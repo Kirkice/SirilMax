@@ -1,0 +1,88 @@
+{
+  "partly_implemented": [
+    "flag/directory", "flag/script",
+    "command/cd", "command/close", "command/convert", "command/crop", "command/exit", "command/load",
+    "command/mirrorx", "command/mirrory", "command/preprocess", "command/register",
+    "command/requires", "command/rotatepi", "command/save", "command/set16bits",
+    "command/set32bits", "command/stack"
+  ],
+  "requirements": [
+    {
+      "id": "scope/commands",
+      "source": "src/core/command_list.h; src/core/command.c; src/main-cli.c",
+      "behavior": "Expand every command and CLI option into explicit/default arguments, compatible command modes and failure cases; cover stdin, named pipes, exit status and persistent settings.",
+      "criterion": "All command entries have test IDs for accepted and rejected invocations with output or side-effect evidence.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/gui",
+      "source": "src/gui/siril3.glade; src/gui/siril-window.c; src/gui/siril-shortcuts.ui",
+      "behavior": "Walk primary windows, menus, settings, dialogs, dynamic controls, shortcuts and task lifecycle on the same platform as the Rust app.",
+      "criterion": "Record defaults, focus, enablement, persistence, results, cancellation and error states with matching interactions and screenshots on both apps.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/formats",
+      "source": "src/io/conversion.c; src/io/image_format_fits.c; src/io/image_formats_libraries.c; src/io/ser.c",
+      "behavior": "Inventory import/export and sequence containers by library/feature; include cutoffs, WCS, compressed HDUs, scaling, metadata, truncated inputs and overwrite behavior.",
+      "criterion": "Record the pinned runtime's format list and build capabilities; replay read/write round trips for each applicable format and variant.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/pinned-native-gui",
+      "source": "build/windows/; .gitlab-ci.yml",
+      "behavior": "Build and launch the pinned native Windows reference GUI.",
+      "criterion": "Version, build options and binary hash recorded; repeatable capture with an isolated configuration.",
+      "status": "blocked"
+    },
+    {
+      "id": "scope/gui-open-fits",
+      "source": "src/io/single_image.c; src/gui/image_display.c",
+      "behavior": "Compare the startup window, then open the same FITS fixture and verify the canvas and controls.",
+      "criterion": "Both native Windows applications respond to the same action with matching visible controls, image and window state. Cross-platform screenshots are diagnostic only.",
+      "status": "blocked"
+    },
+    {
+      "id": "scope/calibration-cfa",
+      "source": "src/core/preprocess.c; src/rt/rt_algo.cc; scripts/OSC_Preprocessing.ssf",
+      "behavior": "Preprocess CFA data with darks, cosmetic correction, optimization, flat equalization and the reference demosaicing options.",
+      "criterion": "Compare calibrated frames and metadata, then run the unmodified OSC scripts to final FITS output.",
+      "status": "not_implemented"
+    },
+    {
+      "id": "scope/registration",
+      "source": "src/registration/registration.c; src/registration/global.c; src/opencv/opencv.cpp",
+      "behavior": "Compare registration methods, interpolation, Drizzle, WCS, selected frames and output sequence containers.",
+      "criterion": "Same fixtures yield matching shifts, frame status, transforms, metadata, and resampled or stacked outputs.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/stack-containers",
+      "source": "src/stacking/; src/core/sequence_filtering.c",
+      "behavior": "Audit SER/FITSEQ, date trails, settings and defaults, filter thresholds, frame exclusions, cancellation and stacking statistics across sessions.",
+      "criterion": "Compare per-frame selection, saved sequence state and output, including expected errors.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/geometry-wcs",
+      "source": "src/algos/geometry.c; src/algos/astrometry_solver.c; src/opencv/opencv.cpp",
+      "behavior": "Check geometry for WCS, other FITS encodings, GUI selection/undo, resampling and non-orthogonal rotations.",
+      "criterion": "Compare geometry, astrometry keywords and operation state on both programs; use real solved FITS fixtures as well as synthetic images.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/postprocessing",
+      "source": "src/algos/; src/filters/; src/core/command_list.h",
+      "behavior": "Catalog post-processing entry points including stretch, background extraction, colour, deconvolution, photometry and pixel filters.",
+      "criterion": "Each in-scope operation is checked with reference default, representative non-default, and invalid input cases.",
+      "status": "not_implemented"
+    },
+    {
+      "id": "scope/shipped-workflows",
+      "source": "scripts/; 3rdparty/scripts/en/",
+      "behavior": "Run all five installed English .ssf scripts without edits on the same astronomical datasets.",
+      "criterion": "Match exit, output files, frame and channel selection, metadata and final pixels; include representative non-synthetic input.",
+      "status": "partial"
+    }
+  ]
+}

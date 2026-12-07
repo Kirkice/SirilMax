@@ -1,0 +1,15 @@
+[package]
+name = "siril-max"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "siril-max"
+
+[dependencies]
+siril-core = { path = "../siril-core" }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.8", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8" }
+image = { version = "=0.25.10", default-features = false }

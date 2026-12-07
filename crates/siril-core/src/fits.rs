@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Reader and writer for uncompressed primary FITS images. Samples remain in FITS order
+//! (bottom row first), with planes stored consecutively.
+
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, BufReader, Read, Write},
+    path::Path,
+};
+
+const BLOCK: usize = 2880;
+const MAX_HEADER_BLOCKS: usize = 256;
+pub(crate) const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct FitsImage {
+    width: u32,
+    height: u32,
+    channels: usize,
+    bitpix: i32,
+    header: BTreeMap<String, String>,
+    cards: Vec<[u8; 80]>,
+    scale: f64,
+    zero: f64,
+    blank: Option<f64>,
+    has_extensions: bool,
+    samples: Vec<f64>,
+    min_max: (f64, f64),
+}
+
+impl FitsImage {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        let mut image = Self::read(BufReader::new(file))?;
+        let header = (image.cards.len() * 80).next_multiple_of(BLOCK);
+        let payload = (image.samples.len() * (image.bitpix.unsigned_abs() as usize / 8))
+            .next_multiple_of(BLOCK);
+        image.has_extensions = length > (header + payload) as u64;
+        Ok(image)
+    }
+
+    pub fn read(mut reader: impl Read) -> io::Result<Self> {
+        let (header, cards) = read_header(&mut reader)?;
+        if header.get("SIMPLE").map(String::as_str) != Some("T") {
+            return Err(invalid(
+                "not a standard FITS primary HDU (SIMPLE must be T)",
+            ));
+        }
+        if header.get("GROUPS").is_some_and(|value| value == "T") {
+            return Err(unsupported("FITS random groups are not supported"));
+        }
+        let axes: u8 = required(&header, "NAXIS")?;
+        let channels = match axes {
+            2 => 1,
+            3 => match required::<usize>(&header, "NAXIS3")? {
+                channels @ (1 | 3) => channels,
+                _ => {
+                    return Err(unsupported(
+                        "only mono and three-plane RGB images are supported",
+                    ));
+                }
+            },
+            _ => {
+                return Err(unsupported(
+                    "expected a 2D image or RGB cube in the primary HDU",
+                ));
+            }
+        };
+        let (width, height): (u32, u32) =
+            (required(&header, "NAXIS1")?, required(&header, "NAXIS2")?);
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(channels))
+            .filter(|&n| n > 0 && n <= MAX_SAMPLES)
+            .ok_or_else(|| {
+                invalid("zero dimensions or image exceeds the current 64 Mi sample limit")
+            })?;
+        let bitpix: i32 = required(&header, "BITPIX")?;
+        let bytes = match bitpix {
+            8 => 1,
+            16 => 2,
+            32 | -32 => 4,
+            -64 => 8,
+            _ => return Err(unsupported(format!("unsupported BITPIX={bitpix}"))),
+        };
+        let scale = number(&header, "BSCALE")?.unwrap_or(1.0);
+        let zero = number(&header, "BZERO")?.unwrap_or(0.0);
+        let blank = if bitpix > 0 && header.contains_key("BLANK") {
+            Some(required::<i32>(&header, "BLANK")? as f64)
+        } else {
+            None
+        };
+        if scale == 0.0 {
+            return Err(invalid("BSCALE must not be zero"));
+        }
+        let mut scratch = [0; 32768];
+        let mut samples = Vec::new();
+        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        while samples.len() < count {
+            let batch = (count - samples.len()).min(scratch.len() / bytes);
+            let data = &mut scratch[..batch * bytes];
+            reader.read_exact(data)?;
+            samples.try_reserve(batch).map_err(io::Error::other)?;
+            for raw in data.chunks_exact(bytes) {
+                let value = match bitpix {
+                    8 => f64::from(raw[0]),
+                    16 => f64::from(i16::from_be_bytes([raw[0], raw[1]])),
+                    32 => f64::from(i32::from_be_bytes(raw.try_into().unwrap())),
+                    -32 => f64::from(f32::from_be_bytes(raw.try_into().unwrap())),
+                    -64 => f64::from_be_bytes(raw.try_into().unwrap()),
+                    _ => unreachable!(),
+                };
+                let value = if blank == Some(value) {
+                    f64::NAN
+                } else {
+                    physical(value, scale, zero)
+                };
+                if value.is_finite() {
+                    min = min.min(value);
+                    max = max.max(value);
+                }
+                samples.push(value);
+            }
+        }
+        let min_max = if min.is_finite() {
+            (min, max)
+        } else {
+            (0.0, 0.0)
+        };
+        Ok(Self {
+            width,
+            height,
+            channels,
+            bitpix,
+            header,
+            cards,
+            scale,
+            zero,
+            blank,
+            has_extensions: false,
+            samples,
+            min_max,
+        })
+    }
+
+    /// Write the decoded primary HDU with the input BITPIX and scaling.
+    /// Removes stale checksums and rejects files with extension data.
+    pub fn write(&self, mut writer: impl Write) -> io::Result<()> {
+        if self.has_extensions {
+            return Err(unsupported(
+                "saving FITS with extension HDUs is not yet supported",
+            ));
+        }
+        let mut header_bytes = 0;
+        for card in &self.cards {
+            if matches!(&card[..8], b"CHECKSUM" | b"DATASUM ") {
+                continue;
+            }
+            writer.write_all(card)?;
+            header_bytes += 80;
+        }
+        pad(&mut writer, header_bytes, b' ')?;
+
+        let mut buffer = [0; BLOCK];
+        let len = self.bitpix.unsigned_abs() as usize / 8;
+        let mut used = 0;
+        for &sample in &self.samples {
+            let mut raw = if self.scale == 1.0 && self.zero == 0.0 {
+                sample
+            } else {
+                (sample - self.zero) / self.scale
+            };
+            if self.bitpix > 0 {
+                raw = if sample.is_nan() {
+                    self.blank
+                        .ok_or_else(|| invalid("undefined integer pixel without BLANK"))?
+                } else {
+                    raw.round()
+                };
+            } else if self.bitpix == -32 {
+                raw = f64::from(raw as f32);
+            }
+            if sample.is_finite()
+                && (self.blank == Some(raw) || physical(raw, self.scale, self.zero) != sample)
+            {
+                return Err(unsupported(
+                    "pixel cannot be stored at the source BITPIX and scaling",
+                ));
+            }
+            let out = &mut buffer[used..used + len];
+            match self.bitpix {
+                8 if (0.0..=255.0).contains(&raw) => out[0] = raw as u8,
+                16 if (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&raw) => {
+                    out.copy_from_slice(&(raw as i16).to_be_bytes());
+                }
+                32 if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&raw) => {
+                    out.copy_from_slice(&(raw as i32).to_be_bytes());
+                }
+                -32 => out.copy_from_slice(&(raw as f32).to_be_bytes()),
+                -64 => out.copy_from_slice(&raw.to_be_bytes()),
+                _ => return Err(invalid("pixel is outside the source BITPIX range")),
+            }
+            used += len;
+            if used == BLOCK {
+                writer.write_all(&buffer)?;
+                used = 0;
+            }
+        }
+        writer.write_all(&buffer[..used])?;
+        pad(&mut writer, used, 0)
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>, overwrite: bool) -> io::Result<()> {
+        crate::output::write_atomic(path.as_ref(), overwrite, |writer| self.write(writer))
+    }
+
+    pub(crate) fn from_unsigned(
+        width: u32,
+        height: u32,
+        channels: usize,
+        eight_bit: bool,
+        samples: Vec<f64>,
+        metadata: &[(&str, &str)],
+    ) -> Self {
+        let bitpix = if eight_bit { 8 } else { 16 };
+        let zero = if eight_bit { 0.0 } else { 32768.0 };
+        let mut cards = vec![
+            make_card("SIMPLE", "T"),
+            make_card("BITPIX", &bitpix.to_string()),
+            make_card("NAXIS", if channels == 1 { "2" } else { "3" }),
+            make_card("NAXIS1", &width.to_string()),
+            make_card("NAXIS2", &height.to_string()),
+        ];
+        if channels == 3 {
+            cards.push(make_card("NAXIS3", "3"));
+        }
+        if !eight_bit {
+            cards.push(make_card("BSCALE", "1"));
+            cards.push(make_card("BZERO", "32768"));
+        }
+        let mut header = BTreeMap::new();
+        for &(key, value) in metadata.iter().filter(|(_, value)| !value.is_empty()) {
+            let value: String = value
+                .chars()
+                .take(32)
+                .map(|c| {
+                    if c.is_ascii_graphic() || c == ' ' {
+                        c
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            cards.push(make_card(key, &format!("'{}'", value.replace('\'', "''"))));
+            header.insert(key.to_owned(), value);
+        }
+        let mut end = [b' '; 80];
+        end[..3].copy_from_slice(b"END");
+        cards.push(end);
+        let min_max = samples
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &sample| {
+                (lo.min(sample), hi.max(sample))
+            });
+        Self {
+            width,
+            height,
+            channels,
+            bitpix,
+            header,
+            cards,
+            scale: 1.0,
+            zero,
+            blank: None,
+            has_extensions: false,
+            samples,
+            min_max,
+        }
+    }
+
+    pub(crate) fn unscaled_integer(&self) -> bool {
+        self.scale == 1.0
+            && match self.bitpix {
+                8 => self.zero == 0.0,
+                16 => self.zero == 0.0 || self.zero == 32768.0,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn signed_short(&self) -> bool {
+        self.bitpix == 16 && self.zero == 0.0
+    }
+
+    pub(crate) fn unscaled_float(&self) -> bool {
+        self.bitpix == -32 && self.scale == 1.0 && self.zero == 0.0
+    }
+
+    pub(crate) fn processed_image(
+        &self,
+        bitpix: i32,
+        samples: Vec<f64>,
+        exposure: Option<f64>,
+    ) -> Self {
+        let (width, height, channels) = (self.width, self.height, self.channels);
+        let zero = if bitpix == 16 { 32768.0 } else { 0.0 };
+        let mut cards = vec![
+            make_card("SIMPLE", "T"),
+            make_card("BITPIX", &bitpix.to_string()),
+            make_card("NAXIS", if channels == 1 { "2" } else { "3" }),
+            make_card("NAXIS1", &width.to_string()),
+            make_card("NAXIS2", &height.to_string()),
+        ];
+        if channels == 3 {
+            cards.push(make_card("NAXIS3", "3"));
+        }
+        if bitpix == 16 {
+            cards.push(make_card("BSCALE", "1"));
+            cards.push(make_card("BZERO", "32768"));
+        }
+        let mut header = BTreeMap::new();
+        for &card in &self.cards {
+            let key = std::str::from_utf8(&card[..8])
+                .unwrap_or_default()
+                .trim_end();
+            if matches!(
+                key,
+                "SIMPLE"
+                    | "BITPIX"
+                    | "NAXIS"
+                    | "NAXIS1"
+                    | "NAXIS2"
+                    | "NAXIS3"
+                    | "BSCALE"
+                    | "BZERO"
+                    | "BLANK"
+                    | "CHECKSUM"
+                    | "DATASUM"
+                    | "END"
+                    | "PROGRAM"
+                    | "MIPS-LO"
+                    | "MIPS-HI"
+                    | "CWHITE"
+                    | "CBLACK"
+                    | "DATAMIN"
+                    | "DATAMAX"
+            ) || (exposure.is_some() && matches!(key, "EXPTIME" | "EXPOSURE"))
+            {
+                continue;
+            }
+            if let Some(value) = self.header.get(key) {
+                header.insert(key.to_owned(), value.clone());
+            }
+            cards.push(card);
+        }
+        cards.push(make_card("PROGRAM", "'Siril Max'"));
+        header.insert("PROGRAM".into(), "Siril Max".into());
+        if let Some(exposure) = exposure.filter(|value| value.is_finite() && *value > 0.0) {
+            let value = format!("{exposure:.14E}");
+            cards.push(make_card("EXPTIME", &value));
+            header.insert("EXPTIME".into(), value);
+        }
+        let mut end = [b' '; 80];
+        end[..3].copy_from_slice(b"END");
+        cards.push(end);
+        let min_max = samples
+            .iter()
+            .copied()
+            .filter(|n| n.is_finite())
+            .fold(None, |range: Option<(f64, f64)>, n| {
+                Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))))
+            })
+            .unwrap_or((0.0, 0.0));
+        Self {
+            width,
+            height,
+            channels,
+            bitpix,
+            header,
+            cards,
+            scale: 1.0,
+            zero,
+            blank: None,
+            has_extensions: false,
+            samples,
+            min_max,
+        }
+    }
+
+    /// In-place pixel permutations follow Siril's FITS (bottom-up) axes.
+    pub(crate) fn flip_axes(&mut self, x: bool, y: bool) -> io::Result<()> {
+        self.check_geometry()?;
+        let (width, height) = (self.width as usize, self.height as usize);
+        for plane in self.samples.chunks_exact_mut(width * height) {
+            if x && y {
+                plane.reverse();
+            } else if x {
+                plane.chunks_exact_mut(width).for_each(<[_]>::reverse);
+            } else if y {
+                for row in 0..height / 2 {
+                    let opposite = height - row - 1;
+                    let (before, after) = plane.split_at_mut(opposite * width);
+                    before[row * width..(row + 1) * width].swap_with_slice(&mut after[..width]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn crop_top_left(&mut self, x: u32, y: u32, w: u32, h: u32) -> io::Result<()> {
+        if w == 0 || h == 0 {
+            return Err(invalid("Crop: width and height must be greater than 0."));
+        }
+        let right = x.checked_add(w).filter(|&v| v <= self.width);
+        let bottom = y.checked_add(h).filter(|&v| v <= self.height);
+        let (Some(right), Some(bottom)) = (right, bottom) else {
+            return Err(invalid(format!(
+                "Crop: width and height, respectively, must be less than {} and {}.",
+                self.width, self.height
+            )));
+        };
+        self.check_geometry()?;
+        let old_stride = self.width as usize;
+        let first_row = (self.height - bottom) as usize;
+        let plane_len = old_stride * self.height as usize;
+        let mut to = 0;
+        for layer in 0..self.channels {
+            for row in first_row..first_row + h as usize {
+                let from = layer * plane_len + row * old_stride;
+                self.samples
+                    .copy_within(from + x as usize..from + right as usize, to);
+                to += w as usize;
+            }
+        }
+        self.samples.truncate(to);
+        self.width = w;
+        self.height = h;
+        for (key, size) in [("NAXIS1", w), ("NAXIS2", h)] {
+            let size = size.to_string();
+            self.set_card(key, &size, &size);
+        }
+        self.min_max = self
+            .samples
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(None, |range: Option<(f64, f64)>, v| {
+                Some(range.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
+            })
+            .unwrap_or((0.0, 0.0));
+        // Cutoffs describe the old region; a reader can derive them from the new image.
+        let stale = [
+            "MIPS-LO", "MIPS-HI", "CWHITE", "CBLACK", "DATAMIN", "DATAMAX",
+        ];
+        self.header.retain(|k, _| !stale.contains(&k.as_str()));
+        self.cards.retain(|card| {
+            !stale.contains(
+                &std::str::from_utf8(&card[..8])
+                    .unwrap_or_default()
+                    .trim_end(),
+            )
+        });
+        Ok(())
+    }
+
+    fn check_geometry(&self) -> io::Result<()> {
+        if self.has_extensions
+            || self
+                .header
+                .keys()
+                .any(|key| key.starts_with("CTYPE") || key.starts_with("CRPIX"))
+        {
+            return Err(unsupported(
+                "geometry with extension HDUs or WCS is not yet supported",
+            ));
+        }
+        if !(self.unscaled_integer() && !self.signed_short() && self.blank.is_none()
+            || self.unscaled_float()
+                && (self.min_max.1 <= 1.0
+                    || self
+                        .keyword("PROGRAM")
+                        .is_some_and(|p| p.to_ascii_lowercase().starts_with("siril"))))
+        {
+            return Err(unsupported(
+                "geometry requires unsigned 8/16-bit or normalized 32-bit FITS",
+            ));
+        }
+        if self.bitpix == 8 && self.min_max.1 > 255.0 {
+            return Err(unsupported("geometry requires unscaled 8-bit FITS"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_card(&mut self, key: &str, value: &str, encoded: &str) {
+        self.header.insert(key.to_owned(), value.to_owned());
+        let card = make_card(key, encoded);
+        if let Some(existing) = self
+            .cards
+            .iter_mut()
+            .find(|card| std::str::from_utf8(&card[..8]).is_ok_and(|field| field.trim_end() == key))
+        {
+            *existing = card;
+        } else {
+            self.cards.insert(self.cards.len() - 1, card);
+        }
+    }
+
+    pub(crate) fn remove_wcs(&mut self) {
+        fn wcs(key: &str) -> bool {
+            matches!(
+                key,
+                "WCSAXES"
+                    | "RADESYS"
+                    | "RADECSYS"
+                    | "EQUINOX"
+                    | "LONPOLE"
+                    | "LATPOLE"
+                    | "A_ORDER"
+                    | "B_ORDER"
+                    | "AP_ORDER"
+                    | "BP_ORDER"
+            ) || ["CRPIX", "CRVAL", "CTYPE", "CUNIT", "CDELT", "CROTA"]
+                .iter()
+                .any(|p| key.starts_with(p))
+                || ["CD", "PC", "PV", "PS"]
+                    .iter()
+                    .any(|p| key.strip_prefix(p).is_some_and(|s| s.contains('_')))
+                || ["A_", "B_", "AP_", "BP_"]
+                    .iter()
+                    .any(|p| key.strip_prefix(p).is_some_and(|s| s.contains('_')))
+        }
+        self.header.retain(|key, _| !wcs(key));
+        self.cards.retain(|card| {
+            !wcs(std::str::from_utf8(&card[..8])
+                .unwrap_or_default()
+                .trim_end())
+        });
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+    pub fn bitpix(&self) -> i32 {
+        self.bitpix
+    }
+    pub fn min_max(&self) -> (f64, f64) {
+        self.min_max
+    }
+    pub fn keyword(&self, key: &str) -> Option<&str> {
+        self.header.get(key).map(String::as_str)
+    }
+    pub fn display_cutoffs(&self) -> (f64, f64) {
+        match (
+            number(&self.header, "MIPS-LO"),
+            number(&self.header, "MIPS-HI"),
+        ) {
+            (Ok(Some(lo)), Ok(Some(hi))) if lo < hi && (hi - lo).is_finite() => (lo, hi),
+            _ => self.min_max,
+        }
+    }
+    pub fn plane(&self, channel: usize) -> Option<&[f64]> {
+        if channel >= self.channels {
+            return None;
+        }
+        let size = self.width as usize * self.height as usize;
+        Some(&self.samples[channel * size..(channel + 1) * size])
+    }
+}
+
+fn make_card(key: &str, value: &str) -> [u8; 80] {
+    let mut card = [b' '; 80];
+    let text = format!("{key:<8}= {value:>20}");
+    card[..text.len()].copy_from_slice(text.as_bytes());
+    card
+}
+
+fn physical(value: f64, scale: f64, zero: f64) -> f64 {
+    let value = if scale == 1.0 { value } else { value * scale };
+    if zero == 0.0 { value } else { value + zero }
+}
+
+fn pad(writer: &mut impl Write, bytes: usize, byte: u8) -> io::Result<()> {
+    let count = (BLOCK - bytes % BLOCK) % BLOCK;
+    writer.write_all(&[byte; BLOCK][..count])
+}
+
+type Header = (BTreeMap<String, String>, Vec<[u8; 80]>);
+
+fn read_header(reader: &mut impl Read) -> io::Result<Header> {
+    let mut block = [0; BLOCK];
+    let mut header = BTreeMap::new();
+    let mut cards = Vec::new();
+    for index in 0..MAX_HEADER_BLOCKS {
+        reader.read_exact(&mut block)?;
+        if index == 0 && !block.starts_with(b"SIMPLE  = ") {
+            return Err(invalid("missing FITS SIMPLE first card"));
+        }
+        for card in block.chunks_exact(80) {
+            cards.push(card.try_into().unwrap());
+            let key = std::str::from_utf8(&card[..8]).map_err(invalid)?.trim_end();
+            if key == "END" {
+                return Ok((header, cards));
+            }
+            if key.is_empty() || &card[8..10] != b"= " {
+                continue;
+            }
+            // Lossy decode of optional metadata allows FITS from cameras that use non-ASCII labels.
+            let value = String::from_utf8_lossy(&card[10..]);
+            header
+                .entry(key.to_owned())
+                .or_insert_with(|| card_value(&value));
+        }
+    }
+    Err(invalid("missing END in the first 256 FITS header blocks"))
+}
+
+fn card_value(raw: &str) -> String {
+    let raw = raw.trim_start();
+    let Some(quoted) = raw.strip_prefix('\'') else {
+        return raw.split('/').next().unwrap_or("").trim_end().to_owned();
+    };
+    let mut chars = quoted.chars().peekable();
+    let mut value = String::new();
+    while let Some(character) = chars.next() {
+        if character == '\'' {
+            if chars.peek() != Some(&'\'') {
+                break;
+            }
+            chars.next();
+        }
+        value.push(character);
+    }
+    value.trim_end().to_owned()
+}
+
+fn required<T: std::str::FromStr>(header: &BTreeMap<String, String>, key: &str) -> io::Result<T> {
+    header
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| invalid(format!("missing or invalid FITS {key}")))
+}
+
+fn number(header: &BTreeMap<String, String>, key: &str) -> io::Result<Option<f64>> {
+    header
+        .get(key)
+        .map(|value| {
+            value
+                .replace(['D', 'd'], "E")
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| invalid(format!("invalid FITS {key}")))
+        })
+        .transpose()
+}
+
+fn invalid(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+fn unsupported(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, error.to_string())
+}

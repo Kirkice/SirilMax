@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The .seq layout and frame naming are ported from Siril's src/io/seqfile.c
+// and src/io/sequence.c. Copyright (C) 2005-2011 Francois Meyer;
+// Copyright (C) 2012-2021 team free-astro. See docs/SIRIL-AUTHORS.txt.
+
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+const MAX_DESCRIPTOR: u64 = 32 * 1024 * 1024;
+const MAX_FRAMES: usize = 1_000_000;
+const FITS_EXTENSIONS: [&str; 3] = ["fit", "fits", "fts"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Regular,
+    Ser,
+    Film,
+    FitsSequence,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sequence {
+    name: String,
+    start: i32,
+    width: usize,
+    reference: Option<usize>,
+    version: Option<i32>,
+    layers: Option<i32>,
+    kind: Kind,
+    frames: Vec<Frame>,
+    // Preserve the rest until their corresponding algorithms are ported.
+    records: Vec<Record>,
+}
+
+#[derive(Debug, Clone)]
+enum Record {
+    Header,
+    Frame(usize),
+    Other(String),
+}
+
+// seqfile.c writes statistics with %lg (six significant digits). Keeping
+// additional digits changes the coefficients of the next stacking command.
+fn seq_stat_number(value: f64) -> String {
+    fn trim_fraction(s: &str) -> &str {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            s
+        }
+    }
+    if !value.is_finite() {
+        return "-999999".to_owned();
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exponent: i32 = exponent.parse().unwrap();
+    if !(-4..6).contains(&exponent) {
+        format!("{}e{exponent:+03}", trim_fraction(mantissa))
+    } else {
+        let fixed = format!("{value:.places$}", places = (5 - exponent) as usize);
+        trim_fraction(&fixed).to_owned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    number: i32,
+    included: bool,
+    legacy_data: Vec<String>,
+}
+
+impl Frame {
+    pub fn number(&self) -> i32 {
+        self.number
+    }
+    pub fn included(&self) -> bool {
+        self.included
+    }
+}
+
+impl Sequence {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut text = String::new();
+        File::open(path)?
+            .take(MAX_DESCRIPTOR + 1)
+            .read_to_string(&mut text)?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> io::Result<Self> {
+        if text.len() as u64 > MAX_DESCRIPTOR {
+            return Err(invalid("sequence descriptor is too large"));
+        }
+        let mut seq = Self {
+            name: String::new(),
+            start: 0,
+            width: 0,
+            reference: None,
+            version: None,
+            layers: None,
+            kind: Kind::Regular,
+            frames: Vec::new(),
+            records: Vec::new(),
+        };
+        let mut frame_count = None;
+        let mut type_seen = false;
+        for (line_no, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line_error = || invalid(format!("invalid sequence record on line {}", line_no + 1));
+            match line.split_ascii_whitespace().next() {
+                Some("S") => {
+                    if frame_count.is_some() {
+                        return Err(line_error());
+                    }
+                    let (name, tail) = split_name(line.trim_ascii_start()[1..].trim_ascii_start())
+                        .ok_or_else(line_error)?;
+                    let mut fields = tail.split_ascii_whitespace();
+                    seq.name = name.to_owned();
+                    seq.start = read_field(&mut fields).ok_or_else(line_error)?;
+                    let count = read_field::<usize>(&mut fields)
+                        .filter(|n| (1..=MAX_FRAMES).contains(n))
+                        .ok_or_else(line_error)?;
+                    let _declared_included: usize =
+                        read_field(&mut fields).ok_or_else(line_error)?;
+                    seq.width = read_field::<usize>(&mut fields)
+                        .filter(|&n| n <= 32)
+                        .ok_or_else(line_error)?;
+                    let reference: i32 = read_field(&mut fields).ok_or_else(line_error)?;
+                    seq.reference = match reference {
+                        -1 => None,
+                        i if i >= 0 && (i as usize) < count => Some(i as usize),
+                        _ => return Err(line_error()),
+                    };
+                    seq.version = fields
+                        .next()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(|_| line_error())?;
+                    if fields.next().is_some() {
+                        return Err(line_error());
+                    }
+                    frame_count = Some(count);
+                    seq.records.push(Record::Header);
+                }
+                Some("I") => {
+                    if frame_count.is_none_or(|count| seq.frames.len() >= count) {
+                        return Err(line_error());
+                    }
+                    let mut fields = line.split_ascii_whitespace().skip(1);
+                    let number = read_field(&mut fields).ok_or_else(line_error)?;
+                    let included = match fields.next() {
+                        Some("0") => false,
+                        Some("1") => true,
+                        _ => return Err(line_error()),
+                    };
+                    let legacy_data: Vec<_> = fields.map(str::to_owned).collect();
+                    if !legacy_data.is_empty()
+                        && (legacy_data.len() != 10
+                            || legacy_data.iter().any(|s| s.parse::<f64>().is_err()))
+                    {
+                        return Err(line_error());
+                    }
+                    seq.records.push(Record::Frame(seq.frames.len()));
+                    seq.frames.push(Frame {
+                        number,
+                        included,
+                        legacy_data,
+                    });
+                }
+                record => {
+                    match record {
+                        Some("L") => {
+                            if seq.layers.is_some() {
+                                return Err(line_error());
+                            }
+                            seq.layers = Some(
+                                read_field::<i32>(&mut line.split_ascii_whitespace().skip(1))
+                                    .filter(|n| matches!(n, -1 | 0 | 1 | 3))
+                                    .ok_or_else(line_error)?,
+                            );
+                        }
+                        Some("TS" | "TA" | "TF") => {
+                            if type_seen {
+                                return Err(line_error());
+                            }
+                            seq.kind = match record.unwrap() {
+                                "TS" => Kind::Ser,
+                                "TA" => Kind::Film,
+                                _ => Kind::FitsSequence,
+                            };
+                            type_seen = true;
+                        }
+                        _ => {}
+                    }
+                    seq.records.push(Record::Other(line.to_owned()));
+                }
+            }
+        }
+        if frame_count != Some(seq.frames.len()) {
+            return Err(invalid("sequence header does not match the frame records"));
+        }
+        Ok(seq)
+    }
+
+    pub fn for_ser(name: &str, count: u32, layers: usize) -> io::Result<Self> {
+        if name.is_empty()
+            || name.contains(['\'', '\r', '\n'])
+            || !(1..=MAX_FRAMES).contains(&(count as usize))
+        {
+            return Err(invalid("invalid SER sequence name or frame count"));
+        }
+        let mut records = vec![
+            Record::Header,
+            Record::Other("TS".into()),
+            Record::Other(format!("L {layers}")),
+        ];
+        records.extend((0..count as usize).map(Record::Frame));
+        Ok(Self {
+            name: name.to_owned(),
+            start: 0,
+            width: 0,
+            reference: None,
+            version: Some(3),
+            layers: Some(layers as i32),
+            kind: Kind::Ser,
+            records,
+            frames: (0..count)
+                .map(|number| Frame {
+                    number: number as i32,
+                    included: true,
+                    legacy_data: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+    pub fn reference(&self) -> Option<usize> {
+        self.reference
+    }
+    pub fn layers(&self) -> Option<i32> {
+        self.layers
+    }
+    pub fn included_count(&self) -> usize {
+        self.frames.iter().filter(|frame| frame.included).count()
+    }
+    /// Read the translation columns of the chosen Siril registration layer.
+    /// Missing layers are equivalent to zero shifts. Ignore Bayer backup rows
+    /// except when using the undemosaiced CFA channel.
+    pub fn integer_shifts(&self, layer: char) -> io::Result<Vec<(i32, i32)>> {
+        let mut scale = 1.0f32;
+        let mut shifts = Vec::new();
+        for record in &self.records {
+            let Record::Other(record) = record else {
+                continue;
+            };
+            let mut fields = record.split_ascii_whitespace();
+            match fields.next().map(str::as_bytes) {
+                Some(b"U") => {
+                    let value: f64 = read_field(&mut fields)
+                        .filter(|value: &f64| value.is_finite() && *value > 0.0)
+                        .ok_or_else(|| invalid("invalid sequence stacking scale"))?;
+                    scale = value as f32;
+                }
+                Some([b'R', key]) if char::from(*key) == layer => {
+                    let x: f32 = read_field(&mut fields)
+                        .filter(|v: &f32| v.is_finite())
+                        .ok_or_else(|| invalid("invalid X registration shift"))?;
+                    let y: f32 = read_field(&mut fields)
+                        .filter(|v: &f32| v.is_finite())
+                        .ok_or_else(|| invalid("invalid Y registration shift"))?;
+                    shifts.push((x, y));
+                    if shifts.len() > self.frames.len() {
+                        return Err(invalid("too many registration rows"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if shifts.is_empty() {
+            return Ok(vec![(0, 0); self.frames.len()]);
+        }
+        // The old reader zero-initializes the registration array.
+        shifts.resize(self.frames.len(), (0.0, 0.0));
+        shifts
+            .into_iter()
+            .map(|(x, y)| {
+                let (x, y) = (x * scale, y * scale);
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(invalid("scaled registration shift is not finite"));
+                }
+                Ok((x.round() as i32, y.round() as i32))
+            })
+            .collect()
+    }
+
+    pub(crate) fn replace_dft_layer(
+        &mut self,
+        layer: char,
+        channels: usize,
+        rows: &[(i32, i32, f64)],
+    ) -> io::Result<()> {
+        let rows = rows
+            .iter()
+            .map(|&(x, y, q)| [f64::from(x), f64::from(y), 0.0, 0.0, 0.0, q])
+            .collect::<Vec<_>>();
+        self.replace_registration_layer(layer, channels, &rows)
+    }
+
+    pub(crate) fn replace_registration_layer(
+        &mut self,
+        layer: char,
+        channels: usize,
+        rows: &[[f64; 6]],
+    ) -> io::Result<()> {
+        let tag = format!("R{layer}");
+        if rows.len() != self.frames.len() {
+            return Err(invalid("registration row count mismatch"));
+        }
+        let mut legacy_other_layer = false;
+        self.records.retain(|record| match record {
+            Record::Other(line) => match line.split_ascii_whitespace().next() {
+                Some("U") => false,
+                Some(key) if key == tag => false,
+                Some(key) if key.len() == 2 && key.starts_with('R') => {
+                    legacy_other_layer = true;
+                    true
+                }
+                _ => true,
+            },
+            _ => true,
+        });
+        if legacy_other_layer && self.version.unwrap_or(-1) != 3 {
+            return Err(invalid(
+                "cannot update a non-v3 descriptor with other registration layers",
+            ));
+        }
+        self.version = Some(3);
+        if self.layers.is_none_or(|layers| layers <= 0) {
+            self.layers = Some(channels as i32);
+            self.records.retain(|record| !matches!(record, Record::Other(line) if line.split_ascii_whitespace().next() == Some("L")));
+            let header = self
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::Header))
+                .unwrap();
+            self.records
+                .insert(header + 1, Record::Other(format!("L {channels}")));
+        }
+        self.records.extend(
+            rows.iter()
+                .map(|[x, y, fwhm, weighted, roundness, quality]| {
+                    Record::Other(format!(
+                        "{tag} {x:.6} {y:.6} {fwhm:.9} {weighted:.9} {roundness:.9} {quality:.9}"
+                    ))
+                }),
+        );
+        Ok(())
+    }
+
+    pub fn first_registration_layer(&self) -> Option<char> {
+        self.records
+            .iter()
+            .filter_map(|record| {
+                let Record::Other(record) = record else {
+                    return None;
+                };
+                match record.split_ascii_whitespace().next()?.as_bytes() {
+                    b"R*" if self.kind == Kind::Ser && self.layers == Some(1) => Some('*'),
+                    [b'R', layer @ b'0'..=b'2'] => Some(char::from(*layer)),
+                    _ => None,
+                }
+            })
+            .min()
+    }
+
+    pub(crate) fn registration_reference(&self) -> usize {
+        if let Some(index) = self.reference {
+            return index;
+        }
+        let mut best = None;
+        if self.version == Some(3) {
+            for layer in ['0', '1', '2', '*'] {
+                let tag = format!("R{layer}");
+                let mut rows = self
+                    .records
+                    .iter()
+                    .filter_map(|record| {
+                        let Record::Other(line) = record else {
+                            return None;
+                        };
+                        let mut fields = line.split_ascii_whitespace();
+                        (fields.next()? == tag).then(|| {
+                            (
+                                fields
+                                    .nth(2)
+                                    .and_then(|v| v.parse::<f64>().ok())
+                                    .unwrap_or(0.0),
+                                fields
+                                    .nth(2)
+                                    .and_then(|v| v.parse::<f64>().ok())
+                                    .unwrap_or(0.0),
+                            )
+                        })
+                    })
+                    .peekable();
+                let Some(&(fwhm, quality)) = rows.peek() else {
+                    continue;
+                };
+                let use_fwhm = fwhm > 0.0;
+                if !use_fwhm && quality <= 0.0 {
+                    continue;
+                }
+                let mut limit = if use_fwhm { 1_000_000.0 } else { 0.0 };
+                for (index, ((fwhm, quality), frame)) in rows.zip(&self.frames).enumerate() {
+                    if !frame.included {
+                        continue;
+                    }
+                    if use_fwhm && fwhm > 0.0 && fwhm < limit {
+                        limit = fwhm;
+                        best = Some(index);
+                    } else if quality > 0.0 && quality > limit {
+                        limit = quality;
+                        best = Some(index);
+                    }
+                }
+            }
+        }
+        best.or_else(|| self.frames.iter().position(Frame::included))
+            .unwrap_or(0)
+    }
+
+    /// Registration diagnostics in descriptor order: FWHM, weighted FWHM,
+    /// roundness and quality. Zero denotes a missing measurement.
+    pub(crate) fn registration_metrics(&self, layer: char) -> io::Result<Vec<[f64; 4]>> {
+        let mut metrics = Vec::new();
+        let tag = format!("R{layer}");
+        for record in &self.records {
+            let Record::Other(line) = record else {
+                continue;
+            };
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next() != Some(tag.as_str()) {
+                continue;
+            }
+            let values = fields
+                .map(str::parse::<f64>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid("invalid registration metric"))?;
+            let row = match (self.version.unwrap_or(-1), values.as_slice()) {
+                (..=0, [_, _, quality]) => [0.0, 0.0, 0.0, *quality],
+                (..=0, [_, _, _, _, _, fwhm, quality, ..]) => [*fwhm, 0.0, 0.0, *quality],
+                (2, [_, _, fwhm, roundness, quality, ..]) => [*fwhm, 0.0, *roundness, *quality],
+                (1 | 3.., [_, _, fwhm, weighted, roundness, quality, ..]) => {
+                    [*fwhm, *weighted, *roundness, *quality]
+                }
+                _ => return Err(invalid("invalid registration metric layout")),
+            };
+            metrics.push(row.map(|v| if v.is_finite() { v } else { 0.0 }));
+            if metrics.len() > self.frames.len() {
+                return Err(invalid("too many registration rows"));
+            }
+        }
+        metrics.resize(self.frames.len(), [0.0; 4]);
+        Ok(metrics)
+    }
+
+    pub(crate) fn update_normalization_statistics(
+        &mut self,
+        cfa: bool,
+        rows: &[(usize, usize, crate::normalization::MeasuredStatistics)],
+    ) {
+        // Replace only the measured records; retain untouched channels and
+        // any original comments and registration rows.
+        let mut updates = std::collections::BTreeMap::new();
+        for &(index, layer, stat) in rows {
+            let layer = if cfa {
+                '*'
+            } else {
+                char::from(b'0' + layer as u8)
+            };
+            let key = format!("M{layer}-{index}");
+            let norm = stat.normalization;
+            let values = [
+                stat.mean,
+                stat.median,
+                stat.sigma,
+                -999999.0,
+                stat.mad,
+                -999999.0,
+                norm.location,
+                norm.scale,
+                stat.min,
+                stat.max,
+                stat.range,
+                norm.noise,
+            ];
+            let mut line = format!("{key} {} {}", stat.total, stat.good);
+            for value in values {
+                line.push(' ');
+                line.push_str(&seq_stat_number(value));
+            }
+            updates.insert(key, line);
+        }
+        for record in &mut self.records {
+            let Record::Other(line) = record else {
+                continue;
+            };
+            if let Some(updated) = line
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|key| updates.remove(key))
+            {
+                *line = updated;
+            }
+        }
+        self.records
+            .extend(updates.into_values().map(Record::Other));
+    }
+
+    pub(crate) fn normalization_cache(
+        &self,
+        cfa: bool,
+    ) -> Vec<[Option<crate::normalization::Statistics>; 3]> {
+        let mut cache = vec![[None; 3]; self.frames.len()];
+        for record in &self.records {
+            let Record::Other(line) = record else {
+                continue;
+            };
+            let mut fields = line.split_ascii_whitespace();
+            let Some((tag, index)) = fields.next().and_then(|field| field.split_once('-')) else {
+                continue;
+            };
+            let layer = match tag {
+                "M*" if cfa => 0,
+                "M0" if !cfa => 0,
+                "M1" if !cfa => 1,
+                "M2" if !cfa => 2,
+                _ => continue,
+            };
+            let Some(row) = index.parse::<usize>().ok().and_then(|i| cache.get_mut(i)) else {
+                continue;
+            };
+            let location = fields.nth(8).and_then(|s| s.parse::<f64>().ok());
+            let scale = fields.next().and_then(|s| s.parse::<f64>().ok());
+            let noise = fields.nth(3).and_then(|s| s.parse::<f64>().ok());
+            if let (Some(location), Some(scale), Some(noise)) = (location, scale, noise)
+                && [location, scale, noise]
+                    .iter()
+                    .all(|n| n.is_finite() && *n != -999999.0)
+                && scale >= 0.0
+                && noise >= 0.0
+            {
+                row[layer] = Some(crate::normalization::Statistics {
+                    location,
+                    scale,
+                    noise,
+                });
+            }
+        }
+        cache
+    }
+
+    pub fn set_reference(&mut self, index: Option<usize>) -> io::Result<()> {
+        if index.is_some_and(|index| index >= self.frames.len()) {
+            return Err(invalid("reference frame is out of bounds"));
+        }
+        self.reference = index;
+        Ok(())
+    }
+    pub fn set_included(&mut self, index: usize, included: bool) -> io::Result<()> {
+        let frame = self
+            .frames
+            .get_mut(index)
+            .ok_or_else(|| invalid("frame is out of bounds"))?;
+        frame.included = included;
+        Ok(())
+    }
+
+    pub fn write(&self, mut writer: impl Write) -> io::Result<()> {
+        for record in &self.records {
+            match record {
+                Record::Header => {
+                    let reference = self.reference.map_or(-1, |i| i as i32);
+                    write!(
+                        writer,
+                        "S '{}' {} {} {} {} {}",
+                        self.name,
+                        self.start,
+                        self.frames.len(),
+                        self.included_count(),
+                        self.width,
+                        reference
+                    )?;
+                    if let Some(version) = self.version {
+                        write!(writer, " {version}")?;
+                    }
+                    writeln!(writer)?;
+                }
+                Record::Frame(index) => {
+                    let frame = &self.frames[*index];
+                    write!(writer, "I {} {}", frame.number, u8::from(frame.included))?;
+                    for value in &frame.legacy_data {
+                        write!(writer, " {value}")?;
+                    }
+                    writeln!(writer)?;
+                }
+                Record::Other(line) => writeln!(writer, "{line}")?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn regular_with_prefix(&self, prefix: &str, layers: usize) -> io::Result<Self> {
+        let name = format!("{prefix}{}", self.name);
+        if self.kind != Kind::Regular
+            || prefix.is_empty()
+            || !sibling_prefix(&name)
+            || name.contains(['\'', '\r', '\n'])
+        {
+            return Err(invalid("invalid prefix or unsupported sequence type"));
+        }
+        let mut records = vec![Record::Header, Record::Other(format!("L {layers}"))];
+        records.extend((0..self.frames.len()).map(Record::Frame));
+        Ok(Self {
+            name,
+            start: self.start,
+            width: self.width,
+            reference: None,
+            version: Some(3),
+            layers: Some(layers as i32),
+            kind: Kind::Regular,
+            records,
+            frames: self
+                .frames
+                .iter()
+                .map(|frame| Frame {
+                    number: frame.number,
+                    included: true,
+                    legacy_data: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
+    /// Keep only successfully registered frames, preserving file numbers.
+    pub(crate) fn retain_registered(&mut self, keep: &[usize]) {
+        self.frames = keep
+            .iter()
+            .map(|&index| self.frames[index].clone())
+            .collect();
+        self.start = self.frames[0].number;
+        self.reference = None;
+        self.records
+            .retain(|record| !matches!(record, Record::Frame(_)));
+        self.records
+            .extend((0..self.frames.len()).map(Record::Frame));
+    }
+
+    pub(crate) fn regular_stem(&self, index: usize) -> io::Result<String> {
+        if self.kind != Kind::Regular || !sibling_prefix(&self.name) {
+            return Err(invalid("invalid regular sequence filename prefix"));
+        }
+        let frame = self
+            .frames
+            .get(index)
+            .ok_or_else(|| invalid("frame is out of bounds"))?;
+        Ok(format!(
+            "{}{:0width$}",
+            self.name,
+            frame.number,
+            width = self.width
+        ))
+    }
+
+    pub fn save(&self, path: impl AsRef<Path>, overwrite: bool) -> io::Result<()> {
+        crate::output::write_atomic(path.as_ref(), overwrite, |writer| self.write(writer))
+    }
+
+    /// Resolve an image of a regular sequence next to its descriptor.
+    /// The preferred extension is tried first; fallbacks are for imported sequences.
+    pub fn frame_path(
+        &self,
+        sequence_path: &Path,
+        index: usize,
+        preferred_extension: &str,
+    ) -> io::Result<PathBuf> {
+        if self.kind != Kind::Regular {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this sequence uses a container that is not yet supported",
+            ));
+        }
+        let preferred = preferred_extension.trim_start_matches('.');
+        if !FITS_EXTENSIONS.contains(&preferred) || !sibling_prefix(&self.name) {
+            return Err(invalid(
+                "invalid sequence filename prefix or FITS extension",
+            ));
+        }
+        let stem = self.regular_stem(index)?;
+        let directory = sequence_path.parent().unwrap_or_else(|| Path::new("."));
+        let candidate = directory.join(format!("{stem}.{preferred}"));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        for extension in FITS_EXTENSIONS.into_iter().filter(|&ext| ext != preferred) {
+            let fallback = directory.join(format!("{stem}.{extension}"));
+            if fallback.is_file() {
+                return Ok(fallback);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("sequence frame {} not found", candidate.display()),
+        ))
+    }
+}
+
+fn read_field<'a, T: std::str::FromStr>(fields: &mut impl Iterator<Item = &'a str>) -> Option<T> {
+    fields.next()?.parse().ok()
+}
+
+fn split_name(text: &str) -> Option<(&str, &str)> {
+    let (name, tail) = if let Some(text) = text.strip_prefix('\'') {
+        text.split_once('\'')?
+    } else {
+        text.split_at(text.find(char::is_whitespace)?)
+    };
+    (!name.is_empty() && !name.contains('\'') && tail.starts_with(char::is_whitespace))
+        .then_some((name, tail))
+}
+
+fn sibling_prefix(name: &str) -> bool {
+    !name.contains(['/', '\\', ':', '\0']) && name != "." && name != ".."
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
