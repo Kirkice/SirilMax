@@ -59,9 +59,10 @@ python tools/parity_real.py --candidate $Candidate --upstream $ReferenceSource -
 
 ```powershell
 python tools/parity_gui_hidden.py --candidate ./target/debug/siril-max.exe --out target/parity-gui-hidden.json
+python tools/parity_gui_hidden.py --classic-ui --candidate ./target/debug/siril-max.exe --out target/parity-gui-hidden-classic.json
 ```
 
-程序启动在独立的 Win32 桌面上。探针不切换桌面、不注入键鼠、不截屏；如果隔离桌面无法建立，不回退到当前桌面。已实测通过 5 个场景：空窗口启动、启动参数打开单张 FITS、普通 `.seq` 打开指定参考帧、独立 SER、通过 `.seq` 打开关联 SER。每项检查窗口标题和 `WM_CLOSE` 后退出码 `0`。报告记录候选二进制和夹具哈希。这些是候选端冒烟证据：不验证画布是否正确绘制、快捷键或焦点行为，也不替代与固定版本原生 Windows 原版的比较。真实输入交互可放到独立 Windows VM 或测试机，不占用用户桌面。
+程序启动在独立的 Win32 桌面上。探针不切换桌面、不注入键鼠、不截屏；如果隔离桌面无法建立，不回退到当前桌面。已实测通过 5 个场景：空窗口启动、启动参数打开单张 FITS、普通 `.seq` 打开指定参考帧、独立 SER、通过 `.seq` 打开关联 SER。每项检查窗口标题和 `WM_CLOSE` 后退出码 `0`。报告记录布局模式、候选二进制和夹具哈希。这些是候选端冒烟证据：不验证画布是否正确绘制、快捷键或焦点行为，也不替代与固定版本原生 Windows 原版的比较。真实输入交互可放到独立 Windows VM 或测试机，不占用用户桌面。
 
 ### 可选的跨平台截图取证（非验收）
 

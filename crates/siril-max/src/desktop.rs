@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod workbench;
+
 use gpui::{
     App, AppContext, BorderStyle, Bounds, Context, ExternalPaths, FocusHandle, InteractiveElement,
     IntoElement, KeyBinding, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels,
@@ -32,7 +34,18 @@ use std::{
     time::Duration,
 };
 
-actions!(siril_max, [OpenFile, SaveFileAs, CloseImage]);
+actions!(
+    siril_max,
+    [
+        OpenFile,
+        SaveFileAs,
+        CloseImage,
+        PreviousFrame,
+        NextFrame,
+        DismissDock,
+        ToggleConsole
+    ]
+);
 
 // Main window colors and layout follow the pinned GTK Glade and dark theme.
 const BG: u32 = 0x292929;
@@ -44,7 +57,7 @@ const SELECTED: u32 = 0x3477c6;
 const VIEWPORT_WIDTH: f32 = 268.0;
 const ERROR: u32 = 0xffa499;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
     Conversion,
     Sequence,
@@ -115,8 +128,10 @@ struct StackJob {
 }
 
 struct Workspace {
+    classic: bool,
     focus: FocusHandle,
     panel: Panel,
+    docks: workbench::Docks,
     document: Option<Document>,
     sequence: Option<ActiveSequence>,
     stack_method: StackMethod,
@@ -139,6 +154,7 @@ struct Workspace {
     master_paths: [Option<PathBuf>; 3],
     conversion_files: Vec<PathBuf>,
     conversion_selected: Option<usize>,
+    conversion_cancel: Option<Arc<AtomicBool>>,
     picking: bool,
     busy: bool,
     native_size: bool,
@@ -148,10 +164,12 @@ struct Workspace {
 }
 
 impl Workspace {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(cx: &mut Context<Self>, classic: bool) -> Self {
         Self {
+            classic,
             focus: cx.focus_handle(),
             panel: Panel::Conversion,
+            docks: workbench::Docks::default(),
             document: None,
             sequence: None,
             stack_method: StackMethod::Sum,
@@ -178,6 +196,7 @@ impl Workspace {
             master_paths: Default::default(),
             conversion_files: Vec::new(),
             conversion_selected: None,
+            conversion_cancel: None,
             picking: false,
             busy: false,
             native_size: false,
@@ -269,19 +288,16 @@ impl Workspace {
                         sequence,
                     }) => {
                         let label = file_label(&path);
-                        let show_sequence = sequence.is_some()
+                        let same_geometry = this.document.as_ref().is_some_and(|doc| {
+                            (doc.fits.width(), doc.fits.height()) == (fits.width(), fits.height())
+                        });
+                        let same_sequence = sequence.is_some()
                             && this.sequence.as_ref().map(|s| &s.path)
-                                != sequence.as_ref().map(|s| &s.path);
-                        if show_sequence {
+                                == sequence.as_ref().map(|s| &s.path);
+                        if this.classic && sequence.is_some() && !same_sequence {
                             this.panel = Panel::Sequence;
                         }
-                        if show_sequence
-                            || sequence.is_none()
-                            || this.document.as_ref().is_some_and(|doc| {
-                                (doc.fits.width(), doc.fits.height())
-                                    != (fits.width(), fits.height())
-                            })
-                        {
+                        if !same_sequence || !same_geometry {
                             this.selection = None;
                             this.selection_start = None;
                             this.registration_layer = None;
@@ -307,7 +323,9 @@ impl Workspace {
                             header_cutoffs,
                             stack_result: false,
                         });
-                        this.native_size = false;
+                        if this.classic || !same_sequence || !same_geometry {
+                            this.native_size = false;
+                        }
                         window.set_window_title(&format!("{label} — Siril Max"));
                     }
                     Err(error) => this.message(
@@ -322,13 +340,20 @@ impl Workspace {
     }
 
     fn move_frame(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .sequence
+            .as_ref()
+            .and_then(|seq| seq.index.checked_add_signed(direction))
+        {
+            self.go_to_frame(index, window, cx);
+        }
+    }
+
+    fn go_to_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut sequence) = self.sequence.clone() else {
             return;
         };
-        let Some(index) = sequence.index.checked_add_signed(direction) else {
-            return;
-        };
-        if index >= sequence.descriptor.frames().len() {
+        if index == sequence.index || index >= sequence.descriptor.frames().len() {
             return;
         }
         sequence.index = index;
@@ -952,35 +977,49 @@ impl Workspace {
         let view = doc.map_or(View::Red, |doc| doc.view);
         let header = doc.is_none_or(|doc| doc.header_cutoffs);
         let enabled = doc.is_some() && !self.busy && !self.picking;
+        let classic = self.classic;
+        let active_tool = if classic {
+            Some(self.panel)
+        } else {
+            self.docks.tool()
+        };
         let channels = if doc.is_some() && !rgb_available {
             &View::ALL[..1]
         } else {
             &View::ALL
         };
-        let tabs = notebook_tabs().children(channels.iter().copied().map(|target| {
-            let label = if channels.len() == 1 {
-                "B&W"
-            } else {
-                target.label()
-            };
-            notebook_tab(target.label(), label, target == view).when(enabled, |tab| {
-                tab.on_click(
-                    cx.listener(move |this, _, window, cx| this.remap(target, header, window, cx)),
-                )
-            })
-        }));
+        let tabs = classic.then(|| {
+            notebook_tabs().children(channels.iter().copied().map(|target| {
+                let label = if channels.len() == 1 {
+                    "B&W"
+                } else {
+                    target.label()
+                };
+                notebook_tab(target.label(), label, target == view).when(enabled, |tab| {
+                    tab.on_click(cx.listener(move |this, _, window, cx| {
+                        this.remap(target, header, window, cx)
+                    }))
+                })
+            }))
+        });
         let canvas = div()
             .id("fits-canvas")
             .min_h_0()
             .flex_1()
             .size_full()
-            .bg(rgb(if doc.is_some() { BG } else { 0x000000 }))
+            .bg(rgb(if !classic {
+                workbench::CANVAS
+            } else if doc.is_some() {
+                BG
+            } else {
+                0x000000
+            }))
             .overflow_hidden()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if paths.paths().len() == 1 {
                     this.open(paths.paths()[0].clone(), window, cx);
                 } else if !this.busy && !this.picking {
-                    this.message("Drop one FITS image at a time".into(), true);
+                    this.message("Drop one image or sequence at a time".into(), true);
                     cx.notify();
                 }
             }))
@@ -1003,7 +1042,7 @@ impl Workspace {
                     let display_size = doc.texture.size(0);
                     let dimensions = (doc.fits.width(), doc.fits.height());
                     let square = self.selection;
-                    let selectable = self.panel == Panel::Registration
+                    let selectable = active_tool == Some(Panel::Registration)
                         && self.register_dft
                         && self.sequence.is_some()
                         && !doc.stack_result
@@ -1018,6 +1057,19 @@ impl Workspace {
                                         display_size.width.0 as f32,
                                         display_size.height.0 as f32,
                                     );
+                                    let distinct = if classic {
+                                        distinct
+                                    } else {
+                                        Bounds::new(
+                                            bounds.origin
+                                                + point(
+                                                    (bounds.size.width - distinct.size.width) / 2.0,
+                                                    (bounds.size.height - distinct.size.height)
+                                                        / 2.0,
+                                                ),
+                                            distinct.size,
+                                        )
+                                    };
                                     layout.set(Some(distinct));
                                     distinct
                                 },
@@ -1112,7 +1164,10 @@ impl Workspace {
                         })
                 }
             })
-            .when(doc.is_none(), |canvas| {
+            .when(doc.is_none() && !classic, |canvas| {
+                canvas.child(self.workbench_empty(cx))
+            })
+            .when(doc.is_none() && classic, |canvas| {
                 canvas
                     .flex()
                     .flex_col()
@@ -1143,14 +1198,17 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .flex_none()
             .min_h_0()
             .min_w_0()
-            .w(px(VIEWPORT_WIDTH))
-            .border_r_1()
-            .border_color(rgb(EDGE))
-            .child(tabs)
-            .when_some(doc, |pane, doc| {
+            .when(classic, |pane| {
+                pane.flex_none()
+                    .w(px(VIEWPORT_WIDTH))
+                    .border_r_1()
+                    .border_color(rgb(EDGE))
+            })
+            .when(!classic, |pane| pane.flex_1())
+            .children(tabs)
+            .when_some(doc.filter(|_| classic), |pane, doc| {
                 pane.child(
                     div()
                         .h(px(19.))
@@ -1163,21 +1221,23 @@ impl Workspace {
                 )
             })
             .child(canvas)
-            .child(
-                div()
-                    .h(px(20.))
-                    .flex_none()
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .when(doc.is_some(), |line| {
-                        line.child(if self.native_size {
-                            "100%      fwhm: N/A"
-                        } else {
-                            "Fit      fwhm: N/A"
-                        })
-                    }),
-            )
+            .when(classic, |pane| {
+                pane.child(
+                    div()
+                        .h(px(20.))
+                        .flex_none()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .when(doc.is_some(), |line| {
+                            line.child(if self.native_size {
+                                "100%      fwhm: N/A"
+                            } else {
+                                "Fit      fwhm: N/A"
+                            })
+                        }),
+                )
+            })
     }
 
     fn append_conversion_files(&mut self, files: impl IntoIterator<Item = PathBuf>) {
@@ -1204,13 +1264,111 @@ impl Workspace {
             let result = picked.await;
             let _ = entity.update_in(cx, |this, _, cx| {
                 this.picking = false;
-                if let Ok(Ok(Some(files))) = result {
-                    this.append_conversion_files(files);
+                match result {
+                    Ok(Ok(Some(files))) => this.append_conversion_files(files),
+                    Ok(Err(error)) => this.message(format!("File picker: {error}"), true),
+                    _ => {}
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn pick_conversion_target(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.picking || self.conversion_files.is_empty() {
+            return;
+        }
+        let directory = self.conversion_files[0]
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let response = cx.prompt_for_new_path(directory, Some("sequence_.seq"));
+        self.picking = true;
+        cx.notify();
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = response.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.picking = false;
+                match result {
+                    Ok(Ok(Some(path))) => this.convert_file_list(path, window, cx),
+                    Ok(Err(error)) => this.message(format!("Conversion dialog: {error}"), true),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn convert_file_list(
+        &mut self,
+        mut path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if path.extension().is_none() {
+            path.as_mut_os_string().push(".seq");
+        }
+        let files = self.conversion_files.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.conversion_cancel = Some(cancel.clone());
+        self.busy = true;
+        self.error = false;
+        self.status = format!("Converting {} files…", files.len());
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let result = siril_core::conversion::convert_files(files, &path, 1, &cancel);
+            (path, result)
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let (path, result) = job.await;
+            let _ = entity.update_in(cx, |this, window, cx| {
+                this.conversion_cancel = None;
+                this.busy = false;
+                match result {
+                    Ok(count) => {
+                        this.message(
+                            format!("Converted {count} frames to {}", file_label(&path)),
+                            false,
+                        );
+                        this.open(path, window, cx);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        this.message("Conversion cancelled".into(), false);
+                    }
+                    Err(error) => this.message(format!("Conversion failed: {error}"), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn can_stop(&self) -> bool {
+        self.registration_cancel
+            .iter()
+            .chain(self.conversion_cancel.iter())
+            .any(|flag| !flag.load(Ordering::Relaxed))
+            || self
+                .stack_job
+                .as_ref()
+                .is_some_and(|job| !job.cancel.load(Ordering::Relaxed))
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        for flag in self
+            .registration_cancel
+            .iter()
+            .chain(self.conversion_cancel.iter())
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = &self.stack_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.status = "Stopping…".into();
+        cx.notify();
     }
 
     fn conversion_panel(
@@ -1459,14 +1617,7 @@ impl Workspace {
     }
 
     fn command_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let running = self
-            .registration_cancel
-            .as_ref()
-            .is_some_and(|flag| !flag.load(Ordering::Relaxed))
-            || self
-                .stack_job
-                .as_ref()
-                .is_some_and(|job| !job.cancel.load(Ordering::Relaxed));
+        let running = self.can_stop();
         div()
             .flex()
             .flex_col()
@@ -1493,14 +1644,7 @@ impl Workspace {
                             .bg(rgb(0x832a30))
                             .when(running, |button| {
                                 button.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(flag) = &this.registration_cancel {
-                                        flag.store(true, Ordering::Relaxed);
-                                    }
-                                    if let Some(job) = &this.stack_job {
-                                        job.cancel.store(true, Ordering::Relaxed);
-                                    }
-                                    this.status = "Stopping…".into();
-                                    cx.notify();
+                                    this.stop(cx);
                                 }))
                             }),
                     ),
@@ -1613,30 +1757,40 @@ impl Workspace {
             )
     }
 
-    fn control_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = notebook_tabs().children(Panel::ALL.map(|panel| {
-            notebook_tab(panel.label(), panel.label(), panel == self.panel).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    this.panel = panel;
-                    cx.notify();
-                },
-            ))
-        }));
+    fn panel_control(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        selected: bool,
+        enabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        if self.classic {
+            control(id, label, selected, enabled)
+        } else {
+            workbench::button(id, label, selected, enabled)
+        }
+    }
+
+    fn panel_content(&self, panel: Panel, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let content = div()
-            .id("panel-content")
+            .id(("panel-content", panel as usize))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .p_3();
-        let content = if self.panel == Panel::Conversion {
-            self.conversion_panel(content, cx)
-        } else if self.panel == Panel::Console {
+        if panel == Panel::Conversion {
+            if self.classic {
+                self.conversion_panel(content, cx)
+            } else {
+                self.workbench_conversion(content, cx)
+            }
+        } else if panel == Panel::Console {
             content
                 .flex()
                 .flex_col()
                 .gap_2()
                 .children(self.log.iter().cloned().map(|line| div().child(line)))
-        } else if self.panel == Panel::Sequence {
+        } else if panel == Panel::Sequence {
             if let Some(seq) = &self.sequence {
                 let frame = &seq.descriptor.frames()[seq.index];
                 let total = seq.descriptor.frames().len();
@@ -1668,22 +1822,34 @@ impl Workspace {
                             .flex()
                             .gap_1()
                             .child(
-                                control("prev", "Previous", false, available && seq.index > 0)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.move_frame(-1, window, cx)
-                                    })),
+                                self.panel_control(
+                                    "prev",
+                                    "Previous",
+                                    false,
+                                    available && seq.index > 0,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.move_frame(-1, window, cx),
+                                )),
                             )
                             .child(
-                                control("next", "Next", false, available && seq.index + 1 < total)
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                self.panel_control(
+                                    "next",
+                                    "Next",
+                                    false,
+                                    available && seq.index + 1 < total,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
                                         this.move_frame(1, window, cx)
-                                    })),
+                                    }),
+                                ),
                             ),
                     )
             } else {
                 content.child("Open a .seq descriptor to load a sequence.")
             }
-        } else if self.panel == Panel::Registration {
+        } else if panel == Panel::Registration {
             let can_run = !self.busy
                 && !self.picking
                 && (!self.register_dft || self.selection.is_some())
@@ -1704,7 +1870,7 @@ impl Workspace {
                 .items_start()
                 .gap_2()
                 .child(
-                    control(
+                    self.panel_control(
                         "register-stars",
                         "Global Star Alignment (deep-sky)",
                         !self.register_dft,
@@ -1719,7 +1885,7 @@ impl Workspace {
                     }),
                 )
                 .child(
-                    control(
+                    self.panel_control(
                         "register-dft",
                         "Image Pattern Alignment (planetary - full disk)",
                         self.register_dft,
@@ -1728,13 +1894,16 @@ impl Workspace {
                     .when(!self.busy, |button| {
                         button.on_click(cx.listener(|this, _, _, cx| {
                             this.register_dft = true;
+                            if !this.classic {
+                                this.native_size = false;
+                            }
                             cx.notify();
                         }))
                     }),
                 )
                 .when(self.register_dft, |content| content.child(label))
                 .when(!self.register_dft, |content| {
-                    content.child(control("register-translation", "Translation only", self.register_translation_only, !self.busy)
+                    content.child(self.panel_control("register-translation", "Translation only", self.register_translation_only, !self.busy)
                         .when(!self.busy, |button| button.on_click(cx.listener(|this, _, _, cx| {
                             this.register_translation_only = !this.register_translation_only;
                             cx.notify();
@@ -1742,7 +1911,7 @@ impl Workspace {
                     .when(!self.register_translation_only, |content| content
                         .child("Transformation:")
                         .child(div().flex().children(Transform::ALL.map(|mode| {
-                            control(mode.label(), mode.label(), mode == self.register_transform, !self.busy)
+                            self.panel_control(mode.label(), mode.label(), mode == self.register_transform, !self.busy)
                                 .when(!self.busy, |button| button.on_click(cx.listener(move |this, _, _, cx| {
                                     this.register_transform = mode;
                                     cx.notify();
@@ -1753,7 +1922,7 @@ impl Workspace {
                         }))
                 })
                 .child(
-                    control(
+                    self.panel_control(
                         "register-selected",
                         "Register selected images",
                         self.register_selected,
@@ -1766,7 +1935,7 @@ impl Workspace {
                         }))
                     }),
                 )
-                .child(control("go-register", "Go register", false, can_run).when(
+                .child(self.panel_control("go-register", "Go register", false, can_run).when(
                     can_run,
                     |button| {
                         button.on_click(
@@ -1774,7 +1943,7 @@ impl Workspace {
                         )
                     },
                 ))
-        } else if self.panel == Panel::Preprocessing {
+        } else if panel == Panel::Preprocessing {
             let enabled = !self.busy && !self.picking;
             let can_process = enabled
                 && self.document.is_some()
@@ -1798,26 +1967,30 @@ impl Workspace {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(control(label, label, path.is_some(), enabled).when(
-                                    enabled,
-                                    |button| {
-                                        button.on_click(cx.listener(move |this, _, window, cx| {
-                                            this.pick_master(slot, label, window, cx)
-                                        }))
-                                    },
-                                ))
+                                .child(
+                                    self.panel_control(label, label, path.is_some(), enabled)
+                                        .when(enabled, |button| {
+                                            button.on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.pick_master(slot, label, window, cx)
+                                                },
+                                            ))
+                                        }),
+                                )
                                 .child(
                                     div().flex_1().min_w_0().truncate().child(
                                         path.map_or_else(|| "Not selected".into(), file_label),
                                     ),
                                 )
                                 .when(path.is_some() && enabled, |row| {
-                                    row.child(control("clear", "Clear", false, true).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.master_paths[slot] = None;
-                                            cx.notify();
-                                        }),
-                                    ))
+                                    row.child(
+                                        self.panel_control("clear", "Clear", false, true).on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.master_paths[slot] = None;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
                                 })
                         }),
                 )
@@ -1830,18 +2003,16 @@ impl Workspace {
                     },
                 )
                 .child(
-                    control("preprocess", "Start pre-processing", false, can_process).when(
-                        can_process,
-                        |button| {
+                    self.panel_control("preprocess", "Start pre-processing", false, can_process)
+                        .when(can_process, |button| {
                             button.on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.preprocess_image(window, cx)
                                 }),
                             )
-                        },
-                    ),
+                        }),
                 )
-        } else if self.panel == Panel::Stacking {
+        } else if panel == Panel::Stacking {
             let enabled = !self.busy && !self.picking;
             let (count, total, has_metrics) = self.sequence.as_ref().map_or((0, 0, false), |seq| {
                 let options = self.stacking_options(seq);
@@ -1866,19 +2037,17 @@ impl Workspace {
                 .gap_2()
                 .child(div().flex().gap_2().children([false, true].map(|force| {
                     let label = if force { "16 bits" } else { "32 bits" };
-                    control(label, label, force == self.stack_force_16bit, enabled).when(
-                        enabled,
-                        |button| {
+                    self.panel_control(label, label, force == self.stack_force_16bit, enabled)
+                        .when(enabled, |button| {
                             button.on_click(cx.listener(move |this, _, _, cx| {
                                 this.stack_force_16bit = force;
                                 cx.notify();
                             }))
-                        },
-                    )
+                        })
                 })))
                 .child("Methods:")
                 .children(StackMethod::ALL.map(|method| {
-                    control(
+                    self.panel_control(
                         method.label(),
                         method.label(),
                         method == self.stack_method,
@@ -1899,7 +2068,7 @@ impl Workspace {
                     |panel| {
                         panel
                             .child(
-                                control(
+                                self.panel_control(
                                     "stack-output-norm",
                                     "Normalize output",
                                     self.stack_normalize_output,
@@ -1915,7 +2084,7 @@ impl Workspace {
                             .child("Normalization:")
                             .child(div().flex().flex_wrap().children(Normalization::ALL.map(
                                 |mode| {
-                                    control(
+                                    self.panel_control(
                                         mode.label(),
                                         mode.label(),
                                         mode == self.stack_norm,
@@ -1934,7 +2103,7 @@ impl Workspace {
                 .when(self.stack_method == StackMethod::Average, |panel| {
                     let can_weight = enabled && self.stack_norm != Normalization::None;
                     let panel = panel.child(
-                        control(
+                        self.panel_control(
                             "stack-weighted",
                             "Weighted",
                             self.stack_weighted && self.stack_norm != Normalization::None,
@@ -1955,7 +2124,7 @@ impl Workspace {
                                 .flex()
                                 .flex_wrap()
                                 .children(Rejection::ALL.map(|kind| {
-                                    control(
+                                    self.panel_control(
                                         kind.label(),
                                         kind.label(),
                                         kind == rejection.kind,
@@ -1986,9 +2155,8 @@ impl Workspace {
                                         .children(
                                             [("decrease", "−", -1.0), ("increase", "+", 1.0)].map(
                                                 |(id, label, direction)| {
-                                                    control(id, label, false, enabled).when(
-                                                        enabled,
-                                                        |button| {
+                                                    self.panel_control(id, label, false, enabled)
+                                                        .when(enabled, |button| {
                                                             button.on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     let percent = matches!(
@@ -2015,8 +2183,7 @@ impl Workspace {
                                                                     cx.notify();
                                                                 },
                                                             ))
-                                                        },
-                                                    )
+                                                        })
                                                 },
                                             ),
                                         )
@@ -2034,7 +2201,7 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .child(
-                            control(
+                            self.panel_control(
                                 metric.label(),
                                 metric.label(),
                                 filter.is_some(),
@@ -2065,17 +2232,22 @@ impl Workspace {
                             row.child(format!("Best {percent:.0}%")).children(
                                 [("less", "−", -5.0), ("more", "+", 5.0)].map(
                                     |(id, label, step)| {
-                                        control(id, label, false, can_add).when(can_add, |button| {
-                                            button.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.stack_filters.set(
-                                                    metric,
-                                                    Some(Limit::BestPercent(
-                                                        (percent + step).clamp(5.0, 100.0),
-                                                    )),
-                                                );
-                                                cx.notify();
-                                            }))
-                                        })
+                                        self.panel_control(id, label, false, can_add).when(
+                                            can_add,
+                                            |button| {
+                                                button.on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        this.stack_filters.set(
+                                                            metric,
+                                                            Some(Limit::BestPercent(
+                                                                (percent + step).clamp(5.0, 100.0),
+                                                            )),
+                                                        );
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            },
+                                        )
                                     },
                                 ),
                             )
@@ -2085,7 +2257,7 @@ impl Workspace {
                     "Stacking {count} images of the {total} of the sequence"
                 ))
                 .child(
-                    control(
+                    self.panel_control(
                         "stack-selected",
                         "Selected frames only",
                         self.stack_included_only,
@@ -2099,7 +2271,7 @@ impl Workspace {
                     }),
                 )
                 .child(
-                    control(
+                    self.panel_control(
                         "stack-start",
                         "Start stacking",
                         false,
@@ -2114,8 +2286,20 @@ impl Workspace {
         } else {
             content
                 .text_color(rgb(MUTED))
-                .child(format!("{} has not been ported yet.", self.panel.label()))
-        };
+                .child(format!("{} has not been ported yet.", panel.label()))
+        }
+    }
+
+    fn control_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = notebook_tabs().children(Panel::ALL.map(|panel| {
+            notebook_tab(panel.label(), panel.label(), panel == self.panel).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.panel = panel;
+                    cx.notify();
+                },
+            ))
+        }));
+        let content = self.panel_content(self.panel, cx);
         div()
             .flex()
             .flex_col()
@@ -2148,25 +2332,52 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenFile, window, cx| this.pick(window, cx)))
             .on_action(cx.listener(|this, _: &SaveFileAs, window, cx| this.save_as(window, cx)))
             .on_action(cx.listener(|this, _: &CloseImage, window, cx| this.close(window, cx)))
-            .child(self.header_bar(enabled, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.viewport(window.scale_factor(), cx))
-                    .child(self.control_center(cx)),
-            )
-            .child(
-                div()
-                    .h(px(20.))
-                    .flex_none()
-                    .pl_2()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(title),
-            )
-            .child(self.image_toolbar(cx))
+            .when(!self.classic, |root| {
+                root.on_action(cx.listener(|this, _: &PreviousFrame, window, cx| {
+                    this.move_frame(-1, window, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &NextFrame, window, cx| this.move_frame(1, window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &DismissDock, _, cx| {
+                    if this.docks.dismiss() {
+                        this.selection_start = None;
+                        cx.notify();
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ToggleConsole, _, cx| {
+                    this.docks.toggle(Panel::Console);
+                    cx.notify();
+                }))
+            })
+            .when(self.classic, |root| {
+                root.child(self.header_bar(enabled, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.viewport(window.scale_factor(), cx))
+                            .child(self.control_center(cx)),
+                    )
+                    .child(
+                        div()
+                            .h(px(20.))
+                            .flex_none()
+                            .pl_2()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(title),
+                    )
+                    .child(self.image_toolbar(cx))
+            })
+            .when(!self.classic, |root| {
+                root.font_family("Geist")
+                    .text_size(px(13.))
+                    .text_color(rgb(workbench::FOREGROUND))
+                    .bg(rgb(workbench::BASE))
+                    .child(self.workbench(window, cx))
+            })
     }
 }
 
@@ -2457,26 +2668,50 @@ fn file_label(path: &Path) -> String {
         .into_owned()
 }
 
-pub fn run(initial_path: Option<PathBuf>) {
+pub fn run(initial_path: Option<PathBuf>, classic: bool) {
     gpui_platform::application().run(move |cx: &mut App| {
+        if !classic {
+            workbench::load_fonts(cx);
+        }
         cx.bind_keys([
             KeyBinding::new("ctrl-o", OpenFile, Some("SirilWorkspace")),
             KeyBinding::new("ctrl-shift-s", SaveFileAs, Some("SirilWorkspace")),
             KeyBinding::new("ctrl-w", CloseImage, Some("SirilWorkspace")),
         ]);
+        if !classic {
+            cx.bind_keys([
+                KeyBinding::new("left", PreviousFrame, Some("SirilWorkspace")),
+                KeyBinding::new("right", NextFrame, Some("SirilWorkspace")),
+                KeyBinding::new("escape", DismissDock, Some("SirilWorkspace")),
+                KeyBinding::new("ctrl-j", ToggleConsole, Some("SirilWorkspace")),
+            ]);
+        }
+        let mut initial_size = if classic {
+            size(px(1120.), px(765.))
+        } else {
+            size(px(1376.), px(835.))
+        };
+        let mut min_size = size(px(960.), px(640.));
+        if !classic && let Some(display) = cx.primary_display() {
+            let screen = display.visible_bounds().size;
+            initial_size.width = initial_size.width.min(screen.width);
+            initial_size.height = initial_size.height.min(screen.height);
+            min_size.width = min_size.width.min(initial_size.width);
+            min_size.height = min_size.height.min(initial_size.height);
+        }
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1120.), px(765.)),
+                initial_size,
                 cx,
             ))),
-            window_min_size: Some(size(px(960.), px(640.))),
+            window_min_size: Some(min_size),
             ..Default::default()
         };
         if let Err(error) = cx.open_window(options, move |window, cx| {
             window.set_window_title("Siril Max");
             cx.new(|cx| {
-                let mut workspace = Workspace::new(cx);
+                let mut workspace = Workspace::new(cx, classic);
                 workspace.focus.focus(window, cx);
                 if let Some(path) = initial_path {
                     workspace.open(path, window, cx);

@@ -127,7 +127,7 @@ class Win32:
         require(self.GetExitCodeProcess(process, ct.byref(code)))
         return code.value
 
-    def probe(self, exe, argument, expected, work, timeout):
+    def probe(self, exe, arguments, expected, work, timeout):
         name = f'SirilParity-{uuid.uuid4().hex}'
         station = self.object_name(require(self.GetProcessWindowStation()))
         # READOBJECTS | CREATEWINDOW | ENUMERATE | WRITEOBJECTS; no SWITCHDESKTOP.
@@ -151,7 +151,7 @@ class Win32:
                 directory.mkdir(parents=True)
                 env[key] = str(directory)
             block = ct.create_unicode_buffer(''.join(f'{key}={env[key]}\0' for key in sorted(env, key=str.upper)) + '\0')
-            args = [str(exe), *([str(argument)] if argument else [])]
+            args = [str(exe), *map(str, arguments)]
             command = ct.create_unicode_buffer(subprocess.list2cmdline(args))
             # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
             # (the last flag keeps a debug executable's console noninteractive).
@@ -197,6 +197,7 @@ def main():
     parser.add_argument('--candidate', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path, help='JSON report path')
     parser.add_argument('--timeout', type=float, default=15, help='seconds per startup case')
+    parser.add_argument('--classic-ui', action='store_true', help='probe the classic UI instead')
     args = parser.parse_args()
     if os.name != 'nt':
         parser.error('the isolated desktop probe requires Windows')
@@ -205,6 +206,7 @@ def main():
     exe = args.candidate.resolve(strict=True)
     win = Win32()
     result = {'mode': 'candidate smoke; not native GUI parity', 'capture': 'none',
+              'shell': 'classic' if args.classic_ui else 'workbench',
               'candidate_sha256': hashlib.sha256(exe.read_bytes()).hexdigest(), 'cases': {}}
     with tempfile.TemporaryDirectory(prefix='siril-gui-no-screen-') as folder:
         work = Path(folder)
@@ -232,7 +234,10 @@ def main():
             directory = work / case
             directory.mkdir()
             try:
-                row = win.probe(exe, argument, expected, directory, args.timeout)
+                arguments = ['--classic-ui'] if args.classic_ui else []
+                if argument is not None:
+                    arguments.append(argument)
+                row = win.probe(exe, arguments, expected, directory, args.timeout)
                 row['smoke_ok'] = bool(row['matched_title'] and row['exit_code'] == 0
                                        and row['input_desktop_isolated'])
             except (OSError, RuntimeError) as err:

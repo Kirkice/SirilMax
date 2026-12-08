@@ -2,19 +2,15 @@
 //! Regular sequence import, following the naming in Siril's conversion.c.
 
 use crate::{image_io, sequence::Sequence};
-use std::{cmp::Ordering, fs, io, path::Path};
+use std::{
+    cmp::Ordering,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
+};
 
 pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> io::Result<usize> {
-    if base.is_empty()
-        || base == "."
-        || base == ".."
-        || base.contains(['/', '\\', '\'', '\r', '\n'])
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid conversion basename",
-        ));
-    }
+    validate_basename(base)?;
     let stem = if base.ends_with(['_', '-']) {
         base.to_owned()
     } else {
@@ -27,10 +23,77 @@ pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> i
             inputs.push(path);
         }
     }
+    let descriptor = output.join(format!("{stem}.seq"));
+    convert_inputs(inputs, &stem, start, &descriptor, None, false)
+}
+
+/// Import only these files into a new regular FITS sequence, without overwriting
+/// any existing products. The descriptor stem is the frame filename prefix.
+pub fn convert_files(
+    inputs: Vec<PathBuf>,
+    descriptor: &Path,
+    start: u32,
+    cancelled: &AtomicBool,
+) -> io::Result<usize> {
+    if !descriptor
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("seq"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "output filename must end in .seq",
+        ));
+    }
+    let stem = descriptor
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    validate_basename(stem)?;
+    if stem.contains([':', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid conversion basename",
+        ));
+    }
+    convert_inputs(inputs, stem, start, descriptor, Some(cancelled), true)
+}
+
+fn validate_basename(base: &str) -> io::Result<()> {
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains(['/', '\\', '\'', '\r', '\n'])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid conversion basename",
+        ));
+    }
+    Ok(())
+}
+
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> io::Result<()> {
+    if cancelled.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "conversion cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn convert_inputs(
+    mut inputs: Vec<PathBuf>,
+    stem: &str,
+    start: u32,
+    descriptor: &Path,
+    cancelled: Option<&AtomicBool>,
+    uniform: bool,
+) -> io::Result<usize> {
     inputs.sort_by(|a, b| {
         natural(
-            &a.file_name().unwrap().to_string_lossy(),
-            &b.file_name().unwrap().to_string_lossy(),
+            &a.file_name().unwrap_or_default().to_string_lossy(),
+            &b.file_name().unwrap_or_default().to_string_lossy(),
         )
     });
     if inputs.is_empty() {
@@ -39,8 +102,12 @@ pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> i
             "No files were found for convert",
         ));
     }
+    check_cancelled(cancelled)?;
+    let output = descriptor
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(output)?;
-    let descriptor = output.join(format!("{stem}.seq"));
     if descriptor.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -50,15 +117,22 @@ pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> i
     let count = inputs.len();
     let mut written = Vec::new();
     let result = (|| {
-        let mut channels = None;
+        let mut shape = None;
         let mut entries = String::new();
         for (offset, input) in inputs.iter().enumerate() {
+            check_cancelled(cancelled)?;
             let index = start
                 .checked_add(offset as u32)
                 .filter(|v| *v < 65535)
                 .ok_or_else(|| io::Error::other("conversion frame number out of range"))?;
             let image = image_io::open(input)?;
-            channels.get_or_insert(image.channels());
+            let dimensions = (image.width(), image.height(), image.channels());
+            if *shape.get_or_insert(dimensions) != dimensions && uniform {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "all sequence frames must have the same dimensions and channel count",
+                ));
+            }
             let target = output.join(format!("{stem}{index:05}.fit"));
             let is_fits = input
                 .extension()
@@ -79,11 +153,12 @@ pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> i
             written.push(target);
             entries.push_str(&format!("I {index} 1\n"));
         }
+        check_cancelled(cancelled)?;
         let text = format!(
             "S '{stem}' {start} {count} {count} 5 -1 3\nL {}\n{entries}",
-            channels.unwrap()
+            shape.unwrap().2
         );
-        Sequence::parse(&text)?.save(&descriptor, false)?;
+        Sequence::parse(&text)?.save(descriptor, false)?;
         Ok(count)
     })();
     if result.is_err() {

@@ -5,7 +5,7 @@ mod output;
 pub mod calibration;
 mod camera_codec;
 mod cfa;
-mod conversion;
+pub mod conversion;
 pub mod fits;
 pub mod frame_filter;
 pub mod image_io;

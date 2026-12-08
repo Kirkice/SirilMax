@@ -72,7 +72,7 @@ pub fn icon(name: &str) -> Option<Arc<RenderImage>> {
         .cloned()
 }
 
-fn raster(bytes: &[u8], edge: u32) -> Option<RenderImage> {
+pub(crate) fn raster(bytes: &[u8], edge: u32) -> Option<RenderImage> {
     let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
     let width = tree.size().width();
     let height = tree.size().height();

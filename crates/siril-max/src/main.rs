@@ -8,7 +8,16 @@ mod siril_assets;
 
 #[cfg(windows)]
 fn main() {
-    desktop::run(std::env::args_os().nth(1).map(Into::into));
+    let mut classic = false;
+    let mut path = None;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--classic-ui" {
+            classic = true;
+        } else if path.is_none() {
+            path = Some(arg.into());
+        }
+    }
+    desktop::run(path, classic);
 }
 
 #[cfg(not(windows))]
