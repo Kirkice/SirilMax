@@ -276,6 +276,22 @@ fn fit_star(
     })
 }
 
+// Scaled sum of squares in the order used by GSL 2.6's CBLAS dnrm2.
+// In particular one infinite component gives infinity, but a second gives
+// an unordered norm (inf/inf). This only affects retries, never output pixels.
+fn residual_norm(values: impl Iterator<Item = f64>) -> f64 {
+    let (mut scale, mut sum) = (0.0, 1.0);
+    for v in values.map(f64::abs).filter(|&v| v != 0.0) {
+        if scale < v {
+            sum = 1.0 + sum * (scale / v).powi(2);
+            scale = v;
+        } else {
+            sum += (v / scale).powi(2);
+        }
+    }
+    scale * sum.sqrt()
+}
+
 // Scaled Levenberg–Marquardt iterations following the MINPACK trust-region
 // rules used by GSL lmsder. The six-parameter subproblem is solved here in
 // scaled normal coordinates; this is not a call to GSL or Siril.
@@ -408,15 +424,15 @@ fn gaussian_fit(samples: &[(f64, f64, f64)], mut p: [f64; 6]) -> Option<[f64; 6]
                 step[i] /= scale[i];
             }
             let next = std::array::from_fn(|i| p[i] + step[i]);
-            let trial: f64 = samples
-                .iter()
-                .map(|&(x, y, v)| model(next, x, y, v).0.powi(2))
-                .sum();
-            let oversized_trial = !trial.is_finite() || trial >= 100.0 * cost;
-            let actual = if oversized_trial {
-                -1.0
+            let trial = residual_norm(samples.iter().map(|&(x, y, v)| model(next, x, y, v).0));
+            let current = cost.sqrt();
+            // GSL's tests are not complements: an unordered norm rejects the
+            // step but does not force the tenfold trust-region contraction.
+            let oversized_trial = 0.1 * trial >= current;
+            let actual = if 0.1 * trial < current {
+                1.0 - (trial / current).powi(2)
             } else {
-                1.0 - trial / cost
+                -1.0
             };
             let ratio = if predicted > 0.0 {
                 actual / predicted
