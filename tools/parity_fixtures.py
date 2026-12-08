@@ -2,6 +2,7 @@
 """Additional formats and unmodified shipped-workflow fixtures."""
 
 from array import array
+import hashlib
 import math
 from pathlib import Path
 import struct
@@ -11,30 +12,97 @@ import sys
 from parity_inventory import REVISION
 
 FORMATS = ('bmp', 'png', 'tiff', 'jpeg', 'pgm', 'ppm')
+JPEG_VARIANTS = {
+    'gray': {'subsampling': 0},
+    '444': {'subsampling': 0},
+    '422': {'subsampling': 1},
+    'progressive-420': {'subsampling': 2, 'progressive': True},
+}
 SER_FORMATS = {'mono8': (0, 8), 'mono16': (0, 16), 'rgb16': (100, 16), 'bgr8': (101, 8)}
 SHIPPED = {
-    'Mono_Preprocessing': ['result'],
+    'Mono_Preprocessing': [
+        'process/bias_stacked', 'process/pp_flat_00001', 'process/pp_flat_stacked',
+        'process/dark_stacked',
+        *(f'process/pp_light_{i:05}' for i in range(1, 4)),
+        *(f'process/r_pp_light_{i:05}' for i in range(1, 4)),
+        'result',
+    ],
     'OSC_Preprocessing': ['result'],
     'OSC_Extract_Ha': ['Ha_result'],
     'OSC_Extract_HaOIII': ['Ha_result', 'OIII_result'],
     'OSC_Preprocessing_WithDrizzle': ['result'],
 }
+# The pinned script writes both final FITS before attempting this load.
+SHIPPED_EXPECTED_FAILURE = {'OSC_Extract_HaOIII': (79, 'OIII_result')}
 
 
-def format_fixture(path, extension):
+def osc_stages(name):
+    """Diagnostic FITS from calibration, extraction and registration."""
+    if not name.startswith('OSC_'):
+        return []
+    prefixes = ['pp_light']
+    if name.startswith('OSC_Extract_Ha'):
+        prefixes += ['Ha_pp_light', 'r_Ha_pp_light']
+        if name.endswith('HaOIII'):
+            prefixes += ['OIII_pp_light', 'r_OIII_pp_light']
+    else:
+        prefixes += ['r_pp_light']
+    return ['process/' + basename for basename in
+            ['bias_stacked', 'pp_flat_00001', 'pp_flat_stacked', 'dark_stacked']
+            + [f'{prefix}_{frame:05}' for prefix in prefixes
+               for frame in (range(1, 4) if prefix == 'r_Ha_pp_light' else [1])]]
+
+
+def format_fixture(path, extension, variant=None):
     from PIL import Image
 
     width, height = 19, 13
     rgba = bytes((i * 17 + i // width * 23) % 251 for i in range(width * height * 3))
     im = Image.frombytes('RGB', (width, height), rgba)
     filename = f'source.{extension}'
-    if extension == 'pgm':
+    if extension == 'pgm' or variant == 'gray':
         im = im.convert('L')
-    if extension in ('pgm', 'ppm'):
+    if variant is not None:
+        im.save(path / filename, format='JPEG', **JPEG_VARIANTS[variant])
+    elif extension in ('pgm', 'ppm'):
         im.save(path / filename, format='PPM')
     else:
         im.save(path / filename)
     (path / 'stack.ssf').write_text(f'requires 0.99.11\nload {filename}\nsave imported.fit\n', encoding='utf-8')
+
+
+def pic_fixture(path, channels):
+    # The raster is signed little-endian, planar, and already in FITS order.
+    width, height = 7, 5
+    header = bytearray(290)
+    struct.pack_into('<I', header, 0, 0x012231fc)
+    struct.pack_into('<2H', header, 68, width, height)
+    struct.pack_into('<6H', header, 80, 0, 0, width - 1, height - 1, 2, 3)
+    struct.pack_into('<H', header, 92, channels)
+    header[94:104] = b'2021-09-24'
+    header[104:116] = b'23:45:12 UTC'
+    pixels = [((i * 3137 + 631) & 65535) - 32768 for i in range(width * height * channels)]
+    pixels[:4] = [0, -32768, 32767, -1]
+    (path / 'source.pic').write_bytes(header + struct.pack(f'<{len(pixels)}h', *pixels))
+    (path / 'stack.ssf').write_text('requires 0.99.11\nload source.pic\nsave imported.fit\n', encoding='utf-8')
+
+
+CAMERA_SAMPLES = {
+    'kodak.kdc': '37e290dbd0053f00e508d02a6b3a2a990432dad1eb74c40a52ca899f0f225ecc',
+    'canon.cr2': 'add8183e643d98d5b07479d50bf5591838451d43449fd3399e2f146cf19beb8d',
+    'example.heic': 'c6a1e7cba3ff88c6ddc41b4269081dedb76ab6e82e5bb1ffac98154aa1c6da56',
+}
+
+
+def camera_fixture(path, name, source):
+    data = (source / name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != CAMERA_SAMPLES[name]:
+        raise ValueError(f'camera fixture hash mismatch: {name}')
+    (path / name).write_bytes(data)
+    # The official HEIC sample contains multiple items. The pinned CLI's
+    # single-image load enters a GTK dialog; convert is its headless path.
+    script = 'convert camera\n' if name.endswith('.heic') else f'load {name}\nsave imported.fit\n'
+    (path / 'stack.ssf').write_text('requires 0.99.11\n' + script, encoding='utf-8')
 
 
 def conversion_fixture(path, write_fit):
@@ -73,6 +141,9 @@ DARK_FIXTURES = {
     'mono-u16': (16, False, False, False),
     'mono-f32': (-32, False, False, False),
     'cfa-u16': (16, True, False, False),
+    'cfa-equalized': (16, True, False, False),
+    'cfa-equalized16': (16, True, True, False),
+    'cfa-equalized-other-diagonal': (-32, True, False, False),
     'cfa-forced16': (16, True, True, False),
     'rgb-u16': (16, False, False, True),
     'xtrans-u16': (16, True, False, False),
@@ -107,7 +178,12 @@ def dark_fixture(path, name, write_fit):
     dark[cold] = 7
     image('master_dark', dark)
     image('master_bias', [700 + (i * 9) % 31 for i in range(area * channels)])
-    image('master_flat', [35000 + (i * 51) % 7200 for i in range(area * channels)])
+    flat = [35000 + (i * 51) % 7200 for i in range(area * channels)]
+    if 'equalized' in name:
+        scale = ([1., .7, .72, 1.3] if name.endswith('other-diagonal') else [.7, 1., 1.3, .72])
+        flat = [round(pixel * scale[(i % width) % 2 + 2 * ((i // width) % 2)])
+                for i, pixel in enumerate(flat)]
+    image('master_flat', flat)
     for frame in (1, 2):
         pixels = [10000 + 25 * (i % width) + 31 * (i // width) + frame * 53
                   + ((i % width) % 2 + (i // width) % 2 * 2) * 1931
@@ -118,6 +194,8 @@ def dark_fixture(path, name, write_fit):
     (path / 'darklight_.seq').write_text(f"S 'darklight_' 1 2 2 4 0 3\nL {channels}\nI 1 1\nI 2 1\n",
                                         encoding='utf-8')
     options = '-cfa' if cfa else ''
+    if 'equalized' in name:
+        options += ' -equalize_cfa'
     mode = 'set16bits' if force else 'set32bits'
     (path / 'stack.ssf').write_text(
         f'requires 0.99.11\n{mode}\n'

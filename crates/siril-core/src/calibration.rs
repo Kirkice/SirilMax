@@ -37,6 +37,8 @@ pub struct Calibration<'a> {
 pub(crate) struct PreprocessOptions {
     pub dark_map: bool,
     pub cfa: bool,
+    pub equalize_cfa: bool,
+    pub debayer: bool,
     pub force_16bit: bool,
 }
 
@@ -301,7 +303,19 @@ pub(crate) fn preprocess_sequence(
             "only regular FITS input sequences can be pre-processed",
         ));
     }
+    let equalized_flat = if opts.equalize_cfa {
+        calibration
+            .masters
+            .flat
+            .map(|flat| equalize_cfa_flat(flat, opts.force_16bit))
+            .transpose()?
+    } else {
+        None
+    };
     let mut calibration = calibration;
+    if let Some(flat) = equalized_flat.as_ref() {
+        calibration.masters.flat = Some(flat);
+    }
     if let (Some(flat), FlatNormalization::Auto) =
         (calibration.masters.flat, calibration.normalization)
     {
@@ -317,7 +331,12 @@ pub(crate) fn preprocess_sequence(
     let result = (|| {
         let reference = FitsImage::open(sequence.frame_path(source, 0, "fit")?)?;
         let shape = (reference.width(), reference.height(), reference.channels());
-        let derived = sequence.regular_with_prefix(prefix, shape.2)?;
+        let layers = if opts.debayer && shape.2 == 1 {
+            3
+        } else {
+            shape.2
+        };
+        let derived = sequence.regular_with_prefix(prefix, layers)?;
         let output = source.with_file_name(format!("{}.seq", derived.name()));
         if output.exists() {
             return Err(io::Error::new(
@@ -333,9 +352,11 @@ pub(crate) fn preprocess_sequence(
                 ));
             }
             let target = source.with_file_name(format!("{}.fit", derived.regular_stem(index)?));
-            calibration
-                .apply_prepared(&frame, &map, opts)?
-                .save(&target, false)?;
+            let mut calibrated = calibration.apply_prepared(&frame, &map, opts)?;
+            if opts.debayer && calibrated.channels() == 1 {
+                calibrated = crate::rcd::debayer(&calibrated)?;
+            }
+            calibrated.save(&target, false)?;
             written.push(target);
         }
         derived.save(&output, false)?;
@@ -347,6 +368,74 @@ pub(crate) fn preprocess_sequence(
         }
     }
     result.map(|path| (path, map))
+}
+
+// Siril computes the means on complete Bayer tiles in the centre, chooses
+// a diagonal from those means, then divides only those two CFA phases.
+fn equalize_cfa_flat(image: &FitsImage, integer: bool) -> io::Result<FitsImage> {
+    validate_depth(image)?;
+    if image.channels() != 1 {
+        return Err(invalid("CFA flat equalization requires a single channel"));
+    }
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let (x0, y0) = (
+        (width / 3).next_multiple_of(2),
+        (height / 3).next_multiple_of(2),
+    );
+    let (x1, y1) = (width.saturating_sub(1 + x0), height.saturating_sub(1 + y0));
+    let src = image.plane(0).unwrap();
+    let words = integer && image.bitpix() > 0;
+    let native = |p| {
+        if words {
+            word(image, p)
+        } else {
+            normalized(image, p)
+        }
+    };
+    let mut mean = [0f32; 4];
+    let mut count = 0usize;
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            let i = y * width + x;
+            for (sum, at) in mean.iter_mut().zip([i, i + 1, i + width, i + width + 1]) {
+                *sum += native(src[at]);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err(invalid(
+            "CFA flat normalization area has no complete Bayer tiles",
+        ));
+    }
+    mean.iter_mut().for_each(|v| *v /= count as f32);
+    let [a, b, c, d] = mean;
+    let (phases, ratios) = if (1.0 - a / d).abs() < (1.0 - b / c).abs() {
+        ([1, width], [b / a, c / d])
+    } else {
+        ([0, width + 1], [a / b, d / c])
+    };
+    if ratios.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return Err(invalid("invalid CFA flat normalization coefficients"));
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(src.len())
+        .map_err(io::Error::other)?;
+    data.extend(src.iter().copied().map(|p| f64::from(native(p))));
+    for y in (0..height - 1).step_by(2) {
+        for x in (0..width - 1).step_by(2) {
+            for (phase, ratio) in phases.into_iter().zip(ratios) {
+                let value = &mut data[y * width + x + phase];
+                let divided = *value as f32 / ratio;
+                *value = if words {
+                    f64::from(divided).round().clamp(0.0, 65535.0)
+                } else {
+                    f64::from(divided)
+                };
+            }
+        }
+    }
+    Ok(image.processed_image(if words { 16 } else { -32 }, data, None))
 }
 
 fn flat_mean(image: &FitsImage, integer: bool) -> io::Result<f32> {
@@ -457,4 +546,24 @@ fn clip(value: f32) -> f32 {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_hot_pixels_are_repaired_in_storage_order() {
+        let mut pixels = [1.0, 30.0, 40.0, 4.0];
+        DarkMap::Hot(vec![1, 2]).repair(&mut pixels, 4, 1, false, false);
+        assert_eq!(pixels, [1.0, 20.5, 12.25, 4.0]);
+    }
+
+    #[test]
+    fn cfa_repairs_use_only_the_same_bayer_phase_at_edges() {
+        let mut pixels = [100.0, 44.0, 10.0, 96.0, 96.0, 96.0, 20.0, 96.0, 31.0];
+        DarkMap::Hot(vec![0]).repair(&mut pixels, 3, 3, true, true);
+        assert_eq!(pixels[0], 20.0);
+        assert_eq!(pixels[1], 44.0);
+    }
 }

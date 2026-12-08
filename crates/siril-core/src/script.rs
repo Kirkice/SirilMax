@@ -22,16 +22,45 @@ use std::{
 
 const BASELINE: [u32; 3] = [0, 99, 11];
 
+#[derive(Clone, Copy)]
+pub struct SessionOptions {
+    pub force_16bit: bool,
+    pub check_requires: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            force_16bit: false,
+            check_requires: true,
+        }
+    }
+}
+
 /// A session owns the script's working directory and virtual current image.
 /// It never changes the process working directory, so GUI sessions can run off-thread.
 pub struct Session {
     directory: PathBuf,
     image: Option<FitsImage>,
     force_16bit: bool,
+    check_requires: bool,
 }
 
 impl Session {
     pub fn new(directory: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::with_options(
+            directory,
+            SessionOptions {
+                check_requires: false,
+                ..SessionOptions::default()
+            },
+        )
+    }
+
+    pub fn with_options(
+        directory: impl Into<PathBuf>,
+        options: SessionOptions,
+    ) -> io::Result<Self> {
         let directory = std::fs::canonicalize(directory.into())?;
         if !directory.is_dir() {
             return Err(invalid("working path is not a directory"));
@@ -39,7 +68,8 @@ impl Session {
         Ok(Self {
             directory,
             image: None,
-            force_16bit: false,
+            force_16bit: options.force_16bit,
+            check_requires: options.check_requires,
         })
     }
 
@@ -58,6 +88,7 @@ impl Session {
     }
 
     fn run_inner(&mut self, input: impl BufRead, mut log: impl FnMut(&str)) -> io::Result<()> {
+        let mut checked = false;
         for (index, line) in input.lines().enumerate() {
             let result = (|| {
                 let line = line?;
@@ -74,6 +105,13 @@ impl Session {
                 let Some((command, args)) = words.split_first() else {
                     return Ok(true);
                 };
+                if command.eq_ignore_ascii_case("requires") {
+                    checked = true;
+                } else if self.check_requires && !checked {
+                    return Err(invalid(
+                        "The \"requires\" command is missing at the top of the script file. This command is needed to check script compatibility.",
+                    ));
+                }
                 log(&format!("Running command: {command}"));
                 self.execute(&command.to_ascii_lowercase(), args, &mut log)
             })();
@@ -136,6 +174,15 @@ impl Session {
                         .collect::<Vec<_>>()
                         .join(" "),
                 );
+                if !path.try_exists()? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "File [{}] does not exist.",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    ));
+                }
                 self.image = Some(crate::image_io::open(path)?);
             }
             ("save", [path]) => {
@@ -177,6 +224,35 @@ impl Session {
                 };
                 image.crop_top_left(parse(x)?, parse(y)?, parse(w)?, parse(h)?)?;
             }
+            ("offset", [level]) => {
+                let value = level
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid("invalid offset level"))?;
+                self.geometry_image()?.offset_pixels(value as i32)?;
+            }
+            ("nozero", [level]) => {
+                let level = level
+                    .parse::<i64>()
+                    .map_err(|_| invalid("invalid replacement value"))?;
+                self.geometry_image()?.replace_zero_pixels(level)?;
+            }
+            ("fill", [level, region @ ..]) => {
+                let level = level
+                    .parse::<i32>()
+                    .map_err(|_| invalid("Wrong parameters."))?;
+                let area = match region {
+                    [] => None,
+                    [x, y, w, h] => {
+                        let parse =
+                            |s: &str| s.parse::<u32>().map_err(|_| invalid("Wrong parameters."));
+                        Some([parse(x)?, parse(y)?, parse(w)?, parse(h)?])
+                    }
+                    _ => return Err(invalid("Wrong parameters.")),
+                };
+                self.geometry_image()?.fill_pixels(i64::from(level), area)?;
+            }
             ("exit", []) => return Ok(false),
             ("stack", [sequence, tail @ ..]) => self.stack(sequence, tail, &mut log)?,
             ("preprocess", [sequence, tail @ ..]) => self.preprocess(sequence, tail, &mut log)?,
@@ -202,6 +278,24 @@ impl Session {
                 log(&format!("Conversion succeeded, {count} file(s) created"));
             }
             ("register", [sequence, tail @ ..]) => self.register(sequence, tail, &mut log)?,
+            ("seqextract_ha" | "seqextract_haoiii", [name, args @ ..]) => {
+                let dual = command == "seqextract_haoiii";
+                let mut prefix = "Ha_";
+                if !dual {
+                    for arg in args {
+                        if let Some(value) = arg.strip_prefix("-prefix=") {
+                            if value.is_empty() {
+                                return Err(invalid(format!(
+                                    "Missing argument to {arg}, aborting."
+                                )));
+                            }
+                            prefix = value;
+                        }
+                    }
+                }
+                let path = input_sequence(self.directory.join(name));
+                crate::cfa::extract_sequence(&path, &Sequence::open(&path)?, prefix, dual)?;
+            }
             (
                 "cd" | "load" | "save" | "close" | "requires" | "stack" | "preprocess" | "register"
                 | "exit" | "set16bits" | "set32bits" | "convert",
@@ -236,6 +330,8 @@ impl Session {
         let mut dark = None;
         let mut flat = None;
         let mut cfa = false;
+        let mut equalize_cfa = false;
+        let mut debayer = false;
         let mut prefix = "pp_";
         for arg in args {
             if let Some(name) = arg
@@ -247,6 +343,10 @@ impl Session {
                 dark = Some(FitsImage::open(input_fits(self.directory.join(name)))?);
             } else if arg == "-cfa" {
                 cfa = true;
+            } else if arg == "-equalize_cfa" {
+                equalize_cfa = true;
+            } else if arg == "-debayer" {
+                debayer = true;
             } else if let Some(name) = arg.strip_prefix("-flat=").filter(|name| !name.is_empty()) {
                 flat = Some(FitsImage::open(input_fits(self.directory.join(name)))?);
             } else if let Some(name) = arg.strip_prefix("-prefix=").filter(|name| !name.is_empty())
@@ -269,6 +369,8 @@ impl Session {
         let opts = PreprocessOptions {
             dark_map: dark.is_some(),
             cfa,
+            equalize_cfa,
+            debayer,
             force_16bit: self.force_16bit,
         };
         let (result, map) = preprocess_sequence(&path, &seq, calibration, prefix, opts)?;
@@ -287,6 +389,7 @@ impl Session {
         mut log: impl FnMut(&str),
     ) -> io::Result<()> {
         let mut shift_only = false;
+        let mut drizzle = false;
         let mut model = Transform::Homography;
         let mut prefix = "r_";
         let mut layer = None;
@@ -295,6 +398,8 @@ impl Session {
             if flag == "-norot" {
                 shift_only = true;
                 model = Transform::Shift;
+            } else if flag == "-drizzle" {
+                drizzle = true;
             } else if let Some(value) = flag.strip_prefix("-transf=") {
                 model = match value.to_ascii_lowercase().as_str() {
                     "shift" => Transform::Shift,
@@ -340,6 +445,11 @@ impl Session {
             minimum_pairs,
         };
         if shift_only {
+            if drizzle {
+                return Err(unsupported(
+                    "stack-time drizzle with -norot is not yet ported",
+                ));
+            }
             let result =
                 registration::global_star_translation(&path, &sequence, options, |_, _| true)?;
             result.sequence.save(&path, true)?;
@@ -348,12 +458,13 @@ impl Session {
                 result.rejected
             ));
         } else {
-            let result = registration::global_star_sequence(
+            let result = registration::global_star_resampled_sequence(
                 &path,
                 &sequence,
                 options,
                 model,
                 prefix,
+                drizzle,
                 |_, _| true,
             )?;
             log(&format!(

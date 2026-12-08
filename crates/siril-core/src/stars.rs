@@ -175,7 +175,9 @@ fn fit_star(
     let mut amplitude = 0.0_f64;
     let mut samples = Vec::with_capacity(4 * radius * radius);
     let radius = radius as isize;
-    for dy in -radius..radius {
+    // The reference extracts a half-open patch in display coordinates.
+    // Its Y axis runs opposite to FITS, so the inclusive end flips sides.
+    for dy in (1 - radius..=radius).rev() {
         for dx in -radius..radius {
             let index = (y as isize + dy) as usize * w + (x as isize + dx) as usize;
             let pixel = plane[index];
@@ -431,6 +433,7 @@ pub(crate) fn global_transform(
     current: &[Star],
     model: Transform,
     minimum: usize,
+    height: u32,
 ) -> Option<(Matrix, usize)> {
     if reference.len().min(current.len()) < minimum {
         return None;
@@ -551,7 +554,18 @@ pub(crate) fn global_transform(
             }
         }
     }
-    best
+    if model != Transform::Homography {
+        return best;
+    }
+    let (seed, _) = best?;
+    // The loose triangle matches go to the pinned homography estimator. A
+    // tight nearest-neighbor cutoff here would drop valid undersampled PSFs
+    // before RANSAC sees them.
+    let mut matching = pairs(seed, reference, current, &grid, 5.0);
+    matching.sort_unstable_by_key(|&(r, _, _)| r);
+    let matched: Vec<_> = matching.iter().map(|&(r, c, _)| to_points(r, c)).collect();
+    let (homography, count) = geometry::robust_homography(&matched, f64::from(height - 1))?;
+    (count >= minimum).then_some((homography, count))
 }
 
 fn bucket(x: f64, y: f64) -> (i64, i64) {

@@ -1,6 +1,6 @@
 # 逐项验收清单
 
-[固定提交与构建记录](REFERENCE.md)规定唯一行为基准。使用同一输入、同一命令或同一 GUI 操作，在隔离的工作目录运行原版和 Rust 程序。整数 FITS 像素必须逐值相同；当前归一化浮点夹具固定绝对容差为 `1e-7`。同时比较契约内的尺寸、位深、通道、元数据、错误和副作用。只允许事先明确的非确定性差异（例如输出的文件创建时间），不以整份 FITS 字节的哈希代替语义比较。
+[固定提交与构建记录](REFERENCE.md)规定唯一行为基准。使用同一输入、同一命令或同一 GUI 操作，在隔离的工作目录运行原版和 Rust 程序。整数 FITS 像素必须逐值相同；当前归一化浮点夹具固定绝对容差为 `1e-7`。同时比较契约内的尺寸、位深、通道、元数据、错误和副作用。不以整份 FITS 字节的哈希代替语义比较。用户批准的上游缺陷例外逐项登记，不修改原始对照结果、不放宽整数容差；只有独立复验达到已批准条件才记为 `approved_deviation`。
 
 ## 生成
 
@@ -19,13 +19,56 @@ python tools/parity_checklist.py $ReferenceSource --report target/parity-workflo
 
 - 原版入口来自 `tools/parity_inventory.py`：去重后的 72 个动作、421 个具名控件信号绑定、32 个快捷键、118 个命令、6 个 CLI 选项、5 份安装的英语脚本（其中一份来自 `3rdparty/scripts/en`）。
 - [acceptance.json](acceptance.json) 记录部分实现及待扩展范围，例如动态 GUI、文件格式、WCS 和脚本端到端。静态入口可能指向同一行为，也不代表穷尽所有行为，不能据此计算复刻百分比。
-- `compare/...` 条目附原版实测证据。当前 **168/177** 项通过：原有 158 项没有回归，新增格式／转换通过 10 项、失败 3 项；5 份原版脚本的 6 个最终产物对照未通过。父级入口不因样例通过而自动整体验收。
-- `--suite formats` 单独跑格式；`--suite shipped --upstream $ReferenceSource` 从固定 Git 提交原样读取脚本，两端脚本退出码和期望产物独立记录。完整对照见 [复刻进度](PARITY.md)。
+- `compare/...` 条目附原版实测证据。当前 **239 项对照通过、3 项批准差异、无未通过用例**（安装相机编解码 DLL，提供三个相机夹具）。PGM／PPM 的 8 位夹具按用户批准的例外验收：原版二进制哈希须匹配 [acceptance.json](acceptance.json)，独立解码源图后须与候选 FITS 零差异，并核对布局和 `ROWORDER`。原始不一致与重复性结果均保留。5 个 OSC 最终产物已在合成夹具上逐像素一致；实拍 M20 数据仍有配准差异。父级入口不因样例通过而自动整体验收。
+- 用 `--group`（可重复）仅复跑所选套件中的指定组；例如 `--suite formats --group format-pgm --group format-ppm` 会同时记录 PNM 原版本身的重复性。`--suite formats` 单独跑所有格式；`--suite shipped --upstream $ReferenceSource` 从固定 Git 提交原样读取脚本。报告对每个产物分别记录 `fits` 和 `runtime`；两者均通过才验收该产物。Ha/OIII 须写出两个匹配的 FITS，并以退出码 1 在第 79 行报告 `OIII_result` 不存在；提前失败或跳过像素比较都不算通过。`shipped_stages` 另列 OSC 中间 FITS 的诊断对照，不计入最终产物通过数。完整对照见 [复刻进度](PARITY.md)。
 
-### GUI 取证（非验收）
+### CLI 启动选项
+
+`--suite cli` 的 13 项已纳入全量回归，12 项对照通过、1 项例外通过：
+
+- `--version`／`-v` 与固定原版的版本输出和退出码一致。
+- `-d` 后按目标目录查找相对脚本。两处同名时选中目标目录的脚本，FITS 产物逐像素一致。目标目录缺少脚本、只有启动目录存在时，Rust 不回退并报错退出 1；固定 WSL 原版在该夹具上退出 139，其缺文件分支使用未初始化的 `GError *`。已按用户批准记为例外：保留原版崩溃结果，且只在复验 Rust 报出指定诊断、退出 1、未运行启动目录同名脚本、未生成新文件时通过。
+- `-i`／`--initfile` 在切换目录前读取配置。已验证 `FITS_type` 确实改变叠加 FITS 位深（16 位和默认 FLOAT32 均与原版匹配），`check_requires` 可改变脚本接受条件，缺失或无效配置可回退到隔离的默认配置。尚未移植的配置键不会生效；不生成或改写用户配置，不声称完整 libconfig 兼容。
+- `--format`／`-f` 按原版布局列出当前支持的导入格式，共同项目一致；装入相机编解码 DLL 后，含 PIC、RAW 与 HEIF 的完整格式列表和退出行为均与固定版一致；未安装 DLL 时不列 RAW／HEIF。
+- 最小 stdin 脚本在两端均正常结束；不代表 stdin 全部边界已验收。
+
+### Windows 相机格式对照
+
+使用 x64 UCRT MinGW-w64、CMake、mingw32-make 选配相机 DLL：
+
+```powershell
+python tools/camera-codecs/build.py --out target/camera-codecs --exe-dir target/debug --samples target/camera-fixtures
+python tools/parity_stack.py --suite camera --camera-fixtures target/camera-fixtures --reference-wsl $Distro $ReferenceCli --candidate $Candidate
+```
+
+全量对照时传 `--camera-fixtures target/camera-fixtures`。构建脚本校验源码及样本哈希。DLL 只链接 LibRaw 0.20.2、libheif 1.11.0、libde265 1.0.11，不链接原版 Siril。Rust 仅从程序所在目录查找相应 ABI 的 DLL，报告绑定其哈希。未安装 DLL 的构建不报告这些能力。
+
+Kodak KDC、Canon CR2 按默认 CFA 路径导入，libheif 多图项 HEIC 示例用原版的无界面 `convert` 主图路径；三个 FITS 整数像素和检查的元数据均一致。原版脚本 `load` 对该多图样本会试图打开 GTK 选择窗口，未计为通过。其他相机机型、RAW RGB 路径、非标准感光阵列、HEIF 内的 AV1、交互式多图选择等未完成验收。固定旧解码库仅用于当前兼容性测试，发布前另行审查支持范围、更新和许可证／对应源码分发。
+
+### 实拍数据工作流
+
+`tools/parity_real.py` 接收本地数据目录，不修改原始帧。目录须包含 `biases/`、`darks/`、`flats/`、`lights/`，每类至少两张匹配的 FITS。脚本取自固定 Git 提交，两端使用逐文件哈希校验的副本；报告记录数据出处、脚本哈希、二进制证据、产物与退出行为，不混入合成回归的计数。
+
+```powershell
+python tools/parity_real.py --candidate $Candidate --upstream $ReferenceSource --reference-wsl $Distro $ReferenceCli --dataset $RealOsc --source '拍摄来源与裁切说明' --script OSC_Preprocessing --out target/parity-real-osc.json
+```
+
+已使用 [Siril 教程](https://siril.org/tutorials/tuto-scripts/)公开的 Colmic ASI2600MC Pro 实拍数据做阶段检查：偏置和暗场各取前两帧，每帧在储存坐标 `x=2048,y=1024` 取 `256×192` 像素、不重采样；两份叠加母帧与原版逐像素一致。另已执行 4 个原样 OSC 脚本：Colmic M20 教程的 `Offsets_3s.zip`、`Darks_180s.zip`、`Flats_3s.zip`、`Brutes_180s.zip` 各取前两份 FITS；从文件储存坐标 `x=2324,y=1384` 提取同一块 `1600×1408` 区域，不重采样，让 Bayer 相位不变。两端均生成预期的 5 个产物，退出行为一致；但 **0/5 个最终产物通过像素对照**。校准、提取及首帧配准在容差内，差异首先出现在第二张配准后的光场，传递到所有最终结果。实拍单色及更广数据集仍待执行。
+
+### Windows GUI 后台冒烟测试（不截图）
+
+```powershell
+python tools/parity_gui_hidden.py --candidate ./target/debug/siril-max.exe --out target/parity-gui-hidden.json
+```
+
+程序启动在独立的 Win32 桌面上。探针不切换桌面、不注入键鼠、不截屏；如果隔离桌面无法建立，不回退到当前桌面。已实测通过 5 个场景：空窗口启动、启动参数打开单张 FITS、普通 `.seq` 打开指定参考帧、独立 SER、通过 `.seq` 打开关联 SER。每项检查窗口标题和 `WM_CLOSE` 后退出码 `0`。报告记录候选二进制和夹具哈希。这些是候选端冒烟证据：不验证画布是否正确绘制、快捷键或焦点行为，也不替代与固定版本原生 Windows 原版的比较。真实输入交互可放到独立 Windows VM 或测试机，不占用用户桌面。
+
+### 可选的跨平台截图取证（非验收）
+
+下列旧探针会在当前桌面创建候选窗口。如需保持使用中的桌面不受影响，使用上面的后台探针，不运行此命令。
 
 ```powershell
 python tools/parity_gui_probe.py --candidate ./target/debug/siril-max.exe --reference-wsl $Distro $ReferenceGui $ReferenceCli --out target/gui-parity-probe
 ```
 
-WSL 需要 `xvfb`、`xauth`、`xdotool`、`x11-apps`。原版已采集空窗口和打开同一 FITS 的截图；候选端曾观测到正确的文件标题，但当前环境未稳定取得有效的 GPUI 窗口画面。报告不会把这些结果计入 CLI 通过数。Windows GUI 仍需原生同平台基准与可用的交互桌面，核对默认值、焦点、启用状态、撤销、取消和错误。
+WSL 需要 `xvfb`、`xauth`、`xdotool`、`x11-apps`。原版已采集空窗口和打开同一 FITS 的截图；旧探针的 PrintWindow 路径未稳定取得有效的 GPUI 画面。后续用 Windows Graphics Capture 按测试窗口句柄成功取得 Siril Max 空窗口与打开同一合成 FITS 的截图；也取得已安装 Windows Siril 1.4.4 的空窗口，仅供诊断。固定版 WSL 对照显示：原版默认进入转换页，左侧画布较窄、右侧工作区较宽，单色开图显示单个 B&W 页签；候选默认进入控制台，画布较宽，仍显示 RGB 页签。修改前的截图和报告位于 `target/gui-window-comparison/`。随后按固定版 Glade 调整了默认转换页、左右分栏、页签、命令区和底栏；打开单色 FITS 后显示 B&W，画布按比例从左上绘制。LOGO 和工具栏 16 个 SVG 直接取自固定提交，见[素材声明](../crates/siril-max/assets/siril-09911/README.md)。修改后的截图位于 `target/gui-window-redesign/`。尚未核对原生 Windows 同版本的标题栏、主题图标，也未完成菜单、转换执行、命令输入和其他工具项的交互对照。两份报告均不计入 CLI 或原生 GUI 通过数。Windows GUI 仍需原生同平台基准与可用的交互桌面，核对默认值、焦点、启用状态、撤销、取消和错误。

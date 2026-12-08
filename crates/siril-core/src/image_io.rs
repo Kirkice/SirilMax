@@ -4,27 +4,44 @@
 
 use crate::fits::{FitsImage, MAX_SAMPLES};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
-use std::{io, path::Path};
+use libjpeg_turbo_rs::{DctMethod, DecodeLimits, Decoder, PixelFormat};
+use std::{
+    fs::File,
+    io::{self, BufReader, Read},
+    path::Path,
+};
+
+const MAX_DECODE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Import families reported by the Siril CLI format inventory, in reference order.
+const BASE_FORMATS: &[(&str, &[&str])] = &[
+    ("FITS", &["fit", "fits", "fts"]),
+    ("BMP", &["bmp"]),
+    ("NetPBM", &["ppm", "pgm", "pnm"]),
+    ("PIC", &["pic"]),
+    ("TIFF", &["tif", "tiff"]),
+    ("JPEG", &["jpg", "jpeg"]),
+    ("PNG", &["png"]),
+];
+
+pub fn import_formats() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
+    let enabled = crate::camera_codec::available();
+    let (first, last) = BASE_FORMATS.split_at(4);
+    first
+        .iter()
+        .copied()
+        .chain(enabled.then_some(("RAW", crate::camera_codec::RAW)))
+        .chain(last.iter().copied())
+        .chain(enabled.then_some(("HEIF", crate::camera_codec::HEIF)))
+}
 
 pub(crate) fn supported_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "fit"
-                    | "fits"
-                    | "fts"
-                    | "bmp"
-                    | "jpg"
-                    | "jpeg"
-                    | "png"
-                    | "pgm"
-                    | "ppm"
-                    | "pnm"
-                    | "tif"
-                    | "tiff"
-            )
+            import_formats()
+                .flat_map(|(_, extensions)| extensions)
+                .any(|supported| ext.eq_ignore_ascii_case(supported))
         })
 }
 
@@ -39,16 +56,27 @@ pub fn open(path: impl AsRef<Path>) -> io::Result<FitsImage> {
         "bmp" => ImageFormat::Bmp,
         "jpg" | "jpeg" => ImageFormat::Jpeg,
         "png" => ImageFormat::Png,
-        "pgm" | "ppm" | "pnm" => ImageFormat::Pnm,
+        "pgm" | "ppm" | "pnm" => return crate::netpbm::read(BufReader::new(File::open(path)?)),
+        "pic" => return crate::pic::read(BufReader::new(File::open(path)?)),
         "tif" | "tiff" => ImageFormat::Tiff,
+        _ if crate::camera_codec::RAW.contains(&extension.as_str()) => {
+            return crate::camera_codec::open(path, true);
+        }
+        _ if crate::camera_codec::HEIF.contains(&extension.as_str()) => {
+            return crate::camera_codec::open(path, false);
+        }
         _ => return FitsImage::open(path),
     };
-    let mut reader = ImageReader::open(path)?;
-    reader.set_format(format);
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode().map_err(io::Error::other)?;
+    let decoded = if format == ImageFormat::Jpeg {
+        decode_jpeg(path)?
+    } else {
+        let mut reader = ImageReader::open(path)?;
+        reader.set_format(format);
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MAX_DECODE_BYTES as u64);
+        reader.limits(limits);
+        reader.decode().map_err(io::Error::other)?
+    };
     let (width, height) = (decoded.width(), decoded.height());
     let (channels, byte) = match &decoded {
         DynamicImage::ImageLuma8(_) | DynamicImage::ImageLumaA8(_) => (1, true),
@@ -96,11 +124,50 @@ pub fn open(path: impl AsRef<Path>) -> io::Result<FitsImage> {
     for key in ["XBINNING", "YBINNING"] {
         image.set_card(key, "1", "1");
     }
-    if matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Tiff | ImageFormat::Pnm
-    ) {
+    if matches!(format, ImageFormat::Png | ImageFormat::Tiff) {
         image.set_card("ROWORDER", "TOP-DOWN", "'TOP-DOWN'");
     }
     Ok(image)
+}
+
+// Siril leaves libjpeg's decoding defaults in place: accurate integer IDCT,
+// fancy chroma upsampling and progressive block smoothing. Use the Rust
+// libjpeg-compatible path rather than the generic image crate's JPEG backend.
+fn decode_jpeg(path: &Path) -> io::Result<DynamicImage> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_DECODE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_DECODE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JPEG input exceeds size limit",
+        ));
+    }
+    let mut limits = DecodeLimits::default();
+    limits.max_pixels = MAX_SAMPLES as u64;
+    limits.max_memory = Some(MAX_DECODE_BYTES as u64);
+    let decoded = Decoder::new_with_limits(&bytes, limits)
+        .map_err(io::Error::other)?
+        .with_dct_method(DctMethod::IsLow)
+        .with_fast_upsample(false)
+        .with_block_smoothing(true)
+        .decode_image()
+        .map_err(io::Error::other)?;
+    let (width, height) = (decoded.width as u32, decoded.height as u32);
+    let image = match (decoded.precision, decoded.pixel_format) {
+        (8, PixelFormat::Grayscale) => {
+            image::GrayImage::from_raw(width, height, decoded.data).map(DynamicImage::ImageLuma8)
+        }
+        (8, PixelFormat::Rgb) => {
+            image::RgbImage::from_raw(width, height, decoded.data).map(DynamicImage::ImageRgb8)
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "JPEG sample type is not supported",
+            ));
+        }
+    };
+    image.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid JPEG sample count"))
 }

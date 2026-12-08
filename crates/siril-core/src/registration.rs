@@ -314,6 +314,18 @@ pub fn global_star_sequence(
     options: StarOptions,
     model: Transform,
     prefix: &str,
+    progress: impl FnMut(usize, usize) -> bool,
+) -> io::Result<AlignedSequence> {
+    global_star_resampled_sequence(path, sequence, options, model, prefix, false, progress)
+}
+
+pub(crate) fn global_star_resampled_sequence(
+    path: &Path,
+    sequence: &Sequence,
+    options: StarOptions,
+    model: Transform,
+    prefix: &str,
+    drizzle: bool,
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> io::Result<AlignedSequence> {
     if sequence.kind() != Kind::Regular {
@@ -378,12 +390,17 @@ pub fn global_star_sequence(
                     "sequence frames must have equal image dimensions and channels",
                 ));
             }
-            let (aligned, row) = if index == reference {
-                (frame, star_record(&anchors, (0.0, 0.0), 0, 0))
+            let (mut aligned, mut row) = if index == reference {
+                let aligned = if drizzle {
+                    double_nearest(&frame)?
+                } else {
+                    frame
+                };
+                (aligned, star_record(&anchors, (0.0, 0.0), 0, 0))
             } else {
                 let candidates = stars::detect(&frame, channel)?;
                 let Some((matrix, inliers)) =
-                    stars::global_transform(&anchors, &candidates, model, minimum)
+                    stars::global_transform(&anchors, &candidates, model, minimum, frame.height())
                 else {
                     continue;
                 };
@@ -393,8 +410,13 @@ pub fn global_star_sequence(
                     inliers,
                     anchors.len(),
                 );
-                (warp_frame(&frame, matrix)?, row)
+                (warp_frame(&frame, matrix, drizzle)?, row)
             };
+            if drizzle {
+                aligned.scale_pixel_size(0.5);
+                row[2] *= 2.0;
+                row[3] *= 2.0;
+            }
             let target = path.with_file_name(format!("{}.fit", derived.regular_stem(index)?));
             aligned.save(&target, false)?;
             written.push(target);
@@ -425,7 +447,46 @@ pub fn global_star_sequence(
     result
 }
 
-fn warp_frame(image: &FitsImage, matrix: Matrix) -> io::Result<FitsImage> {
+fn scaled_shape(image: &FitsImage, factor: u32) -> io::Result<(u32, u32, usize)> {
+    let w = image
+        .width()
+        .checked_mul(factor)
+        .ok_or_else(|| invalid("oversized output width"))?;
+    let h = image
+        .height()
+        .checked_mul(factor)
+        .ok_or_else(|| invalid("oversized output height"))?;
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(image.channels()))
+        .filter(|&n| n <= crate::fits::MAX_SAMPLES)
+        .ok_or_else(|| invalid("oversized registration output"))?;
+    Ok((w, h, image.channels()))
+}
+
+fn double_nearest(image: &FitsImage) -> io::Result<FitsImage> {
+    let shape = scaled_shape(image, 2)?;
+    let w = image.width() as usize;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(shape.0 as usize * shape.1 as usize * shape.2)
+        .map_err(io::Error::other)?;
+    let zero = if image.signed_short() { 32768.0 } else { 0.0 };
+    for channel in 0..shape.2 {
+        for row in image.plane(channel).unwrap().chunks_exact(w) {
+            for _ in 0..2 {
+                for &sample in row {
+                    output.extend([sample + zero; 2]);
+                }
+            }
+        }
+    }
+    let mut output = image.processed_layout(shape, image.bitpix(), output, None);
+    output.remove_wcs();
+    Ok(output)
+}
+
+fn warp_frame(image: &FitsImage, matrix: Matrix, drizzle: bool) -> io::Result<FitsImage> {
     if !image.unscaled_integer() && !image.unscaled_float() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -437,20 +498,28 @@ fn warp_frame(image: &FitsImage, matrix: Matrix) -> io::Result<FitsImage> {
         .ok_or_else(|| invalid("singular registration transformation"))?;
     let w = image.width() as usize;
     let h = image.height() as usize;
+    let shape = scaled_shape(image, if drizzle { 2 } else { 1 })?;
     let mut output = Vec::new();
     output
-        .try_reserve_exact(w * h * image.channels())
+        .try_reserve_exact(shape.0 as usize * shape.1 as usize * shape.2)
         .map_err(io::Error::other)?;
     let bitpix = image.bitpix();
     let zero = if image.signed_short() { 32768.0 } else { 0.0 };
     for layer in 0..image.channels() {
         let input = image.plane(layer).unwrap();
-        for y in 0..h {
-            for x in 0..w {
+        for y in 0..shape.1 {
+            for x in 0..shape.0 {
+                // Scaling is applied before the upstream transform reverses Y:
+                // (2x, 2y + 1) in bottom-up coordinates.
+                let point = if drizzle {
+                    (f64::from(x) * 0.5, (f64::from(y) - 1.0) * 0.5)
+                } else {
+                    (f64::from(x), f64::from(y))
+                };
                 // Warp perspective uses inverse mapping. Quantize interpolation
                 // coordinates to the 1/32-pixel interpolation table grid.
                 let value = inverse
-                    .apply((x as f64, y as f64))
+                    .apply(point)
                     .and_then(|(u, v)| {
                         let (u, v) = (
                             (u * 32.0).round_ties_even() / 32.0,
@@ -490,7 +559,7 @@ fn warp_frame(image: &FitsImage, matrix: Matrix) -> io::Result<FitsImage> {
             }
         }
     }
-    let mut aligned = image.processed_image(bitpix, output, None);
+    let mut aligned = image.processed_layout(shape, bitpix, output, None);
     // The source pixel-to-sky mapping is not valid on the transformed grid.
     aligned.remove_wcs();
     Ok(aligned)

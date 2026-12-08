@@ -3,13 +3,18 @@
 mod output;
 
 pub mod calibration;
+mod camera_codec;
+mod cfa;
 mod conversion;
 pub mod fits;
 pub mod frame_filter;
 pub mod image_io;
+mod netpbm;
 pub mod normalization;
+mod pic;
 pub mod preview;
 mod quality;
+mod rcd;
 pub mod registration;
 mod registration_geometry;
 pub mod rejection;

@@ -34,12 +34,14 @@ use std::{
 
 actions!(siril_max, [OpenFile, SaveFileAs, CloseImage]);
 
-const BG: u32 = 0x202124;
-const PANEL: u32 = 0x28292c;
-const EDGE: u32 = 0x414348;
-const TEXT: u32 = 0xf0f0f1;
-const MUTED: u32 = 0xb1b6bf;
-const SELECTED: u32 = 0x334e70;
+// Main window colors and layout follow the pinned GTK Glade and dark theme.
+const BG: u32 = 0x292929;
+const PANEL: u32 = 0x2e2e2e;
+const EDGE: u32 = 0x202020;
+const TEXT: u32 = 0xe2e2e2;
+const MUTED: u32 = 0x909090;
+const SELECTED: u32 = 0x3477c6;
+const VIEWPORT_WIDTH: f32 = 268.0;
 const ERROR: u32 = 0xffa499;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -135,6 +137,8 @@ struct Workspace {
     selection: Option<Square>,
     selection_start: Option<(u32, u32)>,
     master_paths: [Option<PathBuf>; 3],
+    conversion_files: Vec<PathBuf>,
+    conversion_selected: Option<usize>,
     picking: bool,
     busy: bool,
     native_size: bool,
@@ -147,7 +151,7 @@ impl Workspace {
     fn new(cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
-            panel: Panel::Console,
+            panel: Panel::Conversion,
             document: None,
             sequence: None,
             stack_method: StackMethod::Sum,
@@ -172,12 +176,14 @@ impl Workspace {
             selection: None,
             selection_start: None,
             master_paths: Default::default(),
+            conversion_files: Vec::new(),
+            conversion_selected: None,
             picking: false,
             busy: false,
             native_size: false,
             status: "Ready".into(),
             error: false,
-            log: vec!["Siril Max — FITS viewer development build".into()],
+            log: Vec::new(),
         }
     }
 
@@ -245,7 +251,7 @@ impl Workspace {
             View::Red
         };
         let header_cutoffs =
-            sequence.is_none() || self.document.as_ref().is_none_or(|doc| doc.header_cutoffs);
+            sequence.is_some() && self.document.as_ref().is_some_and(|doc| doc.header_cutoffs);
         let job = cx.background_executor().spawn(async move {
             let result = load_file(&path, sequence, view, header_cutoffs);
             (path, result)
@@ -946,27 +952,30 @@ impl Workspace {
         let view = doc.map_or(View::Red, |doc| doc.view);
         let header = doc.is_none_or(|doc| doc.header_cutoffs);
         let enabled = doc.is_some() && !self.busy && !self.picking;
-        let at_full_resolution = doc.is_some_and(|doc| {
-            let size = doc.texture.size(0);
-            size.width.0 == doc.fits.width() as i32 && size.height.0 == doc.fits.height() as i32
-        });
-        let tabs = strip().children(View::ALL.map(|target| {
-            let available = enabled && (target == View::Red || rgb_available);
-            control(target.label(), target.label(), target == view, available).when(
-                available,
-                |tab| {
-                    tab.on_click(cx.listener(move |this, _, window, cx| {
-                        this.remap(target, header, window, cx)
-                    }))
-                },
-            )
+        let channels = if doc.is_some() && !rgb_available {
+            &View::ALL[..1]
+        } else {
+            &View::ALL
+        };
+        let tabs = notebook_tabs().children(channels.iter().copied().map(|target| {
+            let label = if channels.len() == 1 {
+                "B&W"
+            } else {
+                target.label()
+            };
+            notebook_tab(target.label(), label, target == view).when(enabled, |tab| {
+                tab.on_click(
+                    cx.listener(move |this, _, window, cx| this.remap(target, header, window, cx)),
+                )
+            })
         }));
         let canvas = div()
             .id("fits-canvas")
             .min_h_0()
             .flex_1()
             .size_full()
-            .bg(rgb(0x141518))
+            .bg(rgb(if doc.is_some() { BG } else { 0x000000 }))
+            .overflow_hidden()
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 if paths.paths().len() == 1 {
                     this.open(paths.paths()[0].clone(), window, cx);
@@ -986,6 +995,7 @@ impl Workspace {
                             .flex_none(),
                     )
                 } else {
+                    let display_image = doc.texture.clone();
                     let geometry = Rc::new(Cell::new(None));
                     let layout = geometry.clone();
                     let down = geometry.clone();
@@ -1000,7 +1010,6 @@ impl Workspace {
                         && enabled;
                     canvas
                         .relative()
-                        .child(texture.absolute().inset_0().size_full())
                         .child(
                             drawing_canvas(
                                 move |bounds, _, _| {
@@ -1012,7 +1021,15 @@ impl Workspace {
                                     layout.set(Some(distinct));
                                     distinct
                                 },
-                                move |_, bounds, window, _| {
+                                move |clip, bounds, window, _| {
+                                    let _ = window.paint_image(
+                                        clip,
+                                        bounds,
+                                        gpui::Corners::default(),
+                                        display_image.clone(),
+                                        0,
+                                        false,
+                                    );
                                     if let Some(square) = square {
                                         let sx = f32::from(bounds.size.width) / dimensions.0 as f32;
                                         let sy =
@@ -1098,63 +1115,507 @@ impl Workspace {
             .when(doc.is_none(), |canvas| {
                 canvas
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .text_color(rgb(MUTED))
-                    .child("Open or drop a FITS image here")
+                    .pt(px(10.0))
+                    .when_some(crate::siril_assets::icon("siril"), |canvas, logo| {
+                        canvas.child(
+                            img(logo)
+                                .w(px(175.0))
+                                .h(px(175.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .child(
+                        div()
+                            .mt(px(42.))
+                            .text_size(px(8.))
+                            .line_height(px(10.))
+                            .text_center()
+                            .text_color(rgb(TEXT))
+                            .child("Unstable Development Version")
+                            .child(div().child("commit 5a770750"))
+                            .child(div().child("Please test bugs against"))
+                            .child(div().child("latest git master branch"))
+                            .child(div().child("before reporting them.")),
+                    )
             });
-        let cutoffs = if header {
-            "Header / Min-Max"
-        } else {
-            "Min-Max"
-        };
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .min_h_0()
+            .min_w_0()
+            .w(px(VIEWPORT_WIDTH))
+            .border_r_1()
+            .border_color(rgb(EDGE))
             .child(tabs)
+            .when_some(doc, |pane, doc| {
+                pane.child(
+                    div()
+                        .h(px(19.))
+                        .flex_none()
+                        .pr_1()
+                        .text_right()
+                        .text_xs()
+                        .truncate()
+                        .child(file_label(&doc.path)),
+                )
+            })
             .child(canvas)
             .child(
-                strip()
-                    .child("Linear")
-                    .child(
-                        control("cutoffs", cutoffs, false, enabled).on_click(cx.listener(
-                            move |this, _, window, cx| this.remap(view, !header, window, cx),
-                        )),
-                    )
-                    .child(
-                        control("fit", "Fit", !self.native_size, enabled).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.native_size = false;
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        control(
-                            "actual",
-                            "1:1",
-                            self.native_size,
-                            enabled && at_full_resolution,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if enabled && at_full_resolution {
-                                this.native_size = true;
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .when(doc.is_some() && !at_full_resolution, |bar| {
-                        bar.child("Reduced preview")
+                div()
+                    .h(px(20.))
+                    .flex_none()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .when(doc.is_some(), |line| {
+                        line.child(if self.native_size {
+                            "100%      fwhm: N/A"
+                        } else {
+                            "Fit      fwhm: N/A"
+                        })
                     }),
             )
     }
 
+    fn append_conversion_files(&mut self, files: impl IntoIterator<Item = PathBuf>) {
+        for path in files {
+            if path.is_file() && !self.conversion_files.contains(&path) {
+                self.conversion_files.push(path);
+            }
+        }
+    }
+
+    fn pick_conversion_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.picking {
+            return;
+        }
+        self.picking = true;
+        cx.notify();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add files to convert".into()),
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = picked.await;
+            let _ = entity.update_in(cx, |this, _, cx| {
+                this.picking = false;
+                if let Ok(Ok(Some(files))) = result {
+                    this.append_conversion_files(files);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn conversion_panel(
+        &self,
+        content: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let enabled = !self.busy && !self.picking;
+        content
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex_none()
+                    .text_center()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Source"),
+            )
+            .child(
+                div()
+                    .id("convert-files")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_1()
+                    .border_color(rgb(EDGE))
+                    .bg(rgb(BG))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        if !this.busy && !this.picking {
+                            this.append_conversion_files(paths.paths().iter().cloned());
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .h(px(26.))
+                            .flex_none()
+                            .items_center()
+                            .bg(rgb(PANEL))
+                            .border_b_1()
+                            .border_color(rgb(EDGE))
+                            .child(div().flex_1().px_1().child("Name"))
+                            .child(
+                                div()
+                                    .w(px(65.))
+                                    .border_l_1()
+                                    .border_color(rgb(EDGE))
+                                    .px_1()
+                                    .child("Size"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(85.))
+                                    .border_l_1()
+                                    .border_color(rgb(EDGE))
+                                    .px_1()
+                                    .child("Date"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("convert-file-rows")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .children(self.conversion_files.iter().enumerate().map(
+                                |(idx, path)| {
+                                    div()
+                                        .id(("convert-file", idx))
+                                        .cursor_pointer()
+                                        .px_1()
+                                        .h(px(23.))
+                                        .truncate()
+                                        .when(self.conversion_selected == Some(idx), |row| {
+                                            row.bg(rgb(SELECTED))
+                                        })
+                                        .child(file_label(path))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.conversion_selected = Some(idx);
+                                            cx.notify();
+                                        }))
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.))
+                    .flex_none()
+                    .child(
+                        toolbar_button("convert-add", "+", enabled).when(enabled, |button| {
+                            button.on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_conversion_files(window, cx)
+                            }))
+                        }),
+                    )
+                    .child(
+                        toolbar_button(
+                            "convert-remove",
+                            "−",
+                            enabled && self.conversion_selected.is_some(),
+                        )
+                        .when(
+                            enabled && self.conversion_selected.is_some(),
+                            |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(idx) = this.conversion_selected.take() {
+                                        if idx < this.conversion_files.len() {
+                                            this.conversion_files.remove(idx);
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        toolbar_button(
+                            "convert-clear",
+                            "×",
+                            enabled && !self.conversion_files.is_empty(),
+                        )
+                        .when(
+                            enabled && !self.conversion_files.is_empty(),
+                            |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.conversion_selected = None;
+                                    this.conversion_files.clear();
+                                    cx.notify();
+                                }))
+                            },
+                        ),
+                    ),
+            )
+            .child(div().h(px(1.)).flex_none().bg(rgb(EDGE)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_center()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Destination"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .flex_none()
+                    .child("Sequence name:")
+                    .child(entry_box("").flex_1())
+                    .child(entry_box("00001").w(px(60.)).flex_none())
+                    .child(toolbar_button("convert-format", "FITS images  ▾", false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.))
+                    .flex_none()
+                    .child(
+                        toolbar_button("convert-execute", "Convert", false)
+                            .flex_1()
+                            .flex_shrink_1(),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child("☑ Symbolic Link"))
+                    .child(div().text_color(rgb(MUTED)).child("☐ Debayer")),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                format!("Supported file types: {}.", siril_core::image_io::import_formats()
+                        .map(|(name, _)| name).collect::<Vec<_>>().join(", ")),
+            ))
+    }
+
+    fn header_bar(&self, enabled: bool, cx: &mut Context<Self>) -> gpui::Div {
+        strip()
+            .h(px(43.))
+            .py(px(4.0))
+            .child(
+                toolbar_button("open", "Open", enabled).when(enabled, |button| {
+                    button.on_click(cx.listener(|this, _, window, cx| this.pick(window, cx)))
+                }),
+            )
+            .child(toolbar_button("open-recent", "▾", false))
+            .child(toolbar_button("working-directory", "⌂", false))
+            .child(toolbar_button("undo", "↶", false))
+            .child(toolbar_button("redo", "↷", false))
+            .child(toolbar_button("processing", "⋯ ▾", false))
+            .child(toolbar_button("scripts", "⋯ ▾", false))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Siril-0.99.11"),
+                    )
+                    .child(
+                        div().max_w_full().truncate().text_color(rgb(MUTED)).child(
+                            self.document
+                                .as_ref()
+                                .and_then(|d| d.path.parent())
+                                .map_or_else(
+                                    || {
+                                        std::env::current_dir()
+                                            .ok()
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .unwrap_or_default()
+                                    },
+                                    |p| p.to_string_lossy().into_owned(),
+                                ),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Mem: N/A")
+                    .child(div().child("Disk Space: N/A")),
+            )
+            .child(toolbar_button("threads", "−   +", false))
+            .child(
+                toolbar_button("save", "Save", enabled && self.document.is_some()).when(
+                    enabled && self.document.is_some(),
+                    |button| {
+                        button.on_click(cx.listener(|this, _, window, cx| this.save_as(window, cx)))
+                    },
+                ),
+            )
+            .child(toolbar_button("save-copy", "▾", false))
+            .child(toolbar_button("precision", "32 bits ▾", false))
+            .child(toolbar_button("application-menu", "☰", false))
+    }
+
+    fn command_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let running = self
+            .registration_cancel
+            .as_ref()
+            .is_some_and(|flag| !flag.load(Ordering::Relaxed))
+            || self
+                .stack_job
+                .as_ref()
+                .is_some_and(|job| !job.cancel.load(Ordering::Relaxed));
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(EDGE))
+            .px_2()
+            .pb_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child("Command line"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(entry_box("Type ‘help’ for the list of supported commands").flex_1())
+                    .child(toolbar_button("command-settings", "⚙", false))
+                    .child(
+                        toolbar_button("stop-task", "✕  Stop", running)
+                            .bg(rgb(0x832a30))
+                            .when(running, |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(flag) = &this.registration_cancel {
+                                        flag.store(true, Ordering::Relaxed);
+                                    }
+                                    if let Some(job) = &this.stack_job {
+                                        job.cancel.store(true, Ordering::Relaxed);
+                                    }
+                                    this.status = "Stopping…".into();
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(19.))
+                    .text_center()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(if self.error { ERROR } else { MUTED }))
+                    .child(self.status.clone()),
+            )
+    }
+
+    fn image_toolbar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let enabled = self.document.is_some() && !self.busy && !self.picking;
+        let (view, header) = self
+            .document
+            .as_ref()
+            .map_or((View::Red, false), |doc| (doc.view, doc.header_cutoffs));
+        let (lo, hi) = self.document.as_ref().map_or((0.0, 65535.0), |doc| {
+            if header {
+                doc.fits.display_cutoffs()
+            } else {
+                doc.fits.min_max()
+            }
+        });
+        strip()
+            .h(px(49.))
+            .py_1()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("◯   {hi:.0}"))
+                    .child(div().child(format!("◯   {lo:.0}"))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .text_xs()
+                    .child(
+                        cutoff_option("cutoff-minmax", "Min/Max", !header, enabled).when(
+                            enabled,
+                            |button| {
+                                button.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remap(view, false, window, cx)
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        cutoff_option("cutoff-mips", "MIPS-LO/HI", header, enabled).when(
+                            enabled,
+                            |button| {
+                                button.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remap(view, true, window, cx)
+                                }))
+                            },
+                        ),
+                    )
+                    .child(cutoff_option("cutoff-user", "User", false, false)),
+            )
+            .child(toolbar_button("viewport-mode", "Linear ▾", false))
+            .children(
+                [
+                    "neg",
+                    "cm",
+                    "starfinder",
+                    "astrometry",
+                    "wcs-grid",
+                    "photometry",
+                ]
+                .into_iter()
+                .map(toolbar_icon),
+            )
+            .child(toolbar_button("zoom-out", "−", false))
+            .child(toolbar_button("zoom-in", "+", false))
+            .child(toolbar_button("fit", "⛶", enabled).when(enabled, |button| {
+                button.on_click(cx.listener(|this, _, _, cx| {
+                    this.native_size = false;
+                    cx.notify();
+                }))
+            }))
+            .child(
+                toolbar_button("actual", "1", enabled).when(enabled, |button| {
+                    button.on_click(cx.listener(|this, _, _, cx| {
+                        this.native_size = true;
+                        cx.notify();
+                    }))
+                }),
+            )
+            .children(
+                [
+                    "rotate-acw",
+                    "rotate-cw",
+                    "mirrorx",
+                    "mirrory",
+                    "tilt",
+                    "histo",
+                    "list",
+                    "export",
+                    "sum",
+                ]
+                .into_iter()
+                .map(toolbar_icon),
+            )
+    }
+
     fn control_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = strip().flex_wrap().children(Panel::ALL.map(|panel| {
-            control(panel.label(), panel.label(), panel == self.panel, true).on_click(cx.listener(
+        let tabs = notebook_tabs().children(Panel::ALL.map(|panel| {
+            notebook_tab(panel.label(), panel.label(), panel == self.panel).on_click(cx.listener(
                 move |this, _, _, cx| {
                     this.panel = panel;
                     cx.notify();
@@ -1167,7 +1628,9 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .p_3();
-        let content = if self.panel == Panel::Console {
+        let content = if self.panel == Panel::Conversion {
+            self.conversion_panel(content, cx)
+        } else if self.panel == Panel::Console {
             content
                 .flex()
                 .flex_col()
@@ -1656,24 +2119,23 @@ impl Workspace {
         div()
             .flex()
             .flex_col()
-            .w(px(408.))
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .min_h_0()
-            .border_l_1()
-            .border_color(rgb(EDGE))
             .bg(rgb(PANEL))
             .child(tabs)
             .child(content)
+            .child(self.command_bar(cx))
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = !self.busy && !self.picking;
-        let title = self
-            .document
-            .as_ref()
-            .map_or_else(|| "No image open".to_owned(), |doc| file_label(&doc.path));
+        let title = self.document.as_ref().map_or_else(
+            || "- none -".to_owned(),
+            |doc| format!("Image: {}", file_label(&doc.path)),
+        );
         div()
             .size_full()
             .flex()
@@ -1686,27 +2148,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenFile, window, cx| this.pick(window, cx)))
             .on_action(cx.listener(|this, _: &SaveFileAs, window, cx| this.save_as(window, cx)))
             .on_action(cx.listener(|this, _: &CloseImage, window, cx| this.close(window, cx)))
-            .child(
-                strip()
-                    .child(
-                        control("open", "Open", false, enabled)
-                            .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx))),
-                    )
-                    .child(
-                        control("save", "Save As", false, enabled && self.document.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| this.save_as(window, cx))),
-                    )
-                    .child(control("processing", "Image Processing", false, false))
-                    .child(control("scripts", "Scripts", false, false))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(MUTED))
-                            .child(title),
-                    ),
-            )
+            .child(self.header_bar(enabled, cx))
             .child(
                 div()
                     .flex()
@@ -1716,51 +2158,15 @@ impl Render for Workspace {
                     .child(self.control_center(cx)),
             )
             .child(
-                strip()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(rgb(if self.error { ERROR } else { MUTED }))
-                            .child(self.status.clone()),
-                    )
-                    .when(self.registration_cancel.is_some(), |bar| {
-                        let active = self
-                            .registration_cancel
-                            .as_ref()
-                            .is_some_and(|flag| !flag.load(Ordering::Relaxed));
-                        bar.child(control("stop-registration", "Stop", false, active).when(
-                            active,
-                            |button| {
-                                button.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(flag) = &this.registration_cancel {
-                                        flag.store(true, Ordering::Relaxed);
-                                        this.status = "Stopping…".into();
-                                        cx.notify();
-                                    }
-                                }))
-                            },
-                        ))
-                    })
-                    .when(self.stack_job.is_some(), |bar| {
-                        let active = self
-                            .stack_job
-                            .as_ref()
-                            .is_some_and(|job| !job.cancel.load(Ordering::Relaxed));
-                        bar.child(
-                            control("stop", "Stop", false, active).when(active, |button| {
-                                button.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(job) = &this.stack_job {
-                                        job.cancel.store(true, Ordering::Relaxed);
-                                        this.status = "Stopping…".into();
-                                        cx.notify();
-                                    }
-                                }))
-                            }),
-                        )
-                    }),
+                div()
+                    .h(px(20.))
+                    .flex_none()
+                    .pl_2()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(title),
             )
+            .child(self.image_toolbar(cx))
     }
 }
 
@@ -1775,14 +2181,7 @@ fn registration_layer(view: View) -> usize {
 fn fitted_bounds(bounds: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
     let ratio = (f32::from(bounds.size.width) / width).min(f32::from(bounds.size.height) / height);
     let fitted = size(px(width * ratio), px(height * ratio));
-    Bounds::new(
-        bounds.origin
-            + point(
-                (bounds.size.width - fitted.width) / 2.0,
-                (bounds.size.height - fitted.height) / 2.0,
-            ),
-        fitted,
-    )
+    Bounds::new(bounds.origin, fitted)
 }
 
 fn image_pixel(
@@ -1817,6 +2216,108 @@ fn strip() -> gpui::Div {
         .bg(rgb(PANEL))
         .border_b_1()
         .border_color(rgb(EDGE))
+}
+
+fn notebook_tabs() -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .h(px(38.))
+        .items_end()
+        .bg(rgb(BG))
+        .border_b_1()
+        .border_color(rgb(EDGE))
+}
+
+fn notebook_tab(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .h(px(34.))
+        .px(px(11.))
+        .items_center()
+        .text_size(px(12.))
+        .child(label)
+        .when(selected, |tab| {
+            tab.border_b_2().border_color(rgb(SELECTED)).bg(rgb(PANEL))
+        })
+        .when(!selected, |tab| tab.text_color(rgb(0xbcbcbc)))
+}
+
+fn toolbar_button(
+    id: &'static str,
+    title: &'static str,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    control(id, title, false, enabled)
+        .flex()
+        .h(px(29.))
+        .items_center()
+        .justify_center()
+        .bg(rgb(0x333333))
+        .border_1()
+        .border_color(rgb(EDGE))
+}
+
+fn entry_box(placeholder: &'static str) -> gpui::Div {
+    div()
+        .h(px(27.))
+        .flex()
+        .items_center()
+        .px_2()
+        .truncate()
+        .text_xs()
+        .text_color(rgb(MUTED))
+        .bg(rgb(BG))
+        .border_1()
+        .border_color(rgb(EDGE))
+        .rounded_sm()
+        .child(placeholder)
+}
+
+fn toolbar_icon(name: &'static str) -> gpui::Div {
+    div()
+        .w(px(25.))
+        .h(px(26.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(0.54)
+        .when_some(crate::siril_assets::icon(name), |el, icon| {
+            el.child(
+                img(icon)
+                    .w(px(23.))
+                    .h(px(23.))
+                    .object_fit(ObjectFit::Contain),
+            )
+        })
+}
+
+fn cutoff_option(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .gap_1()
+        .h(px(13.))
+        .items_center()
+        .text_size(px(10.))
+        .child(
+            div()
+                .text_color(rgb(if selected { SELECTED } else { MUTED }))
+                .child(if selected { "⦿" } else { "◯" }),
+        )
+        .child(label)
+        .when(enabled, |el| el.cursor_pointer())
 }
 
 fn control(
@@ -1966,10 +2467,10 @@ pub fn run(initial_path: Option<PathBuf>) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1250.), px(790.)),
+                size(px(1120.), px(765.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(760.), px(480.))),
+            window_min_size: Some(size(px(960.), px(640.))),
             ..Default::default()
         };
         if let Err(error) = cx.open_window(options, move |window, cx| {

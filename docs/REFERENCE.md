@@ -36,4 +36,8 @@ python tools/parity_stack.py --suite all --reference-wsl $Distro $ReferenceCli -
 - GCC 10.2.1、OpenCV 4.5.1、GTK 3.24.24、CFITSIO 3.49、GLib 2.66.8。
 - 原版 CLI SHA-256：`2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140`；原版 GUI SHA-256：`1610ea8bbbaf797fe6fe5c9b8df7efc2f7eed935bd4186ae86a86cfab5d6b470`。原版 GUI 已在 Xvfb 启动，尚未进行操作对照。
 
+### Netpbm 初始化诊断（非正式验收）
+
+在独立源码工作树中，仅在 `import_pnm_to_fits` 读取 `fit->ry` 后、进入样本转换之前增加 `fit->naxes[0] = fit->rx; fit->naxes[1] = fit->ry; fit->type = DATA_USHORT;`。给该诊断 CLI 的 `--version` 加 `-netpbm-diagnostic` 后缀，避免误用为正式基准。用相同的 P5/P6 输入重复执行 `load` → `save` 核对样本。正式测试仍用上述未修改的 CLI；应用运行也不依赖诊断二进制。
+
 跨系统 CLI 结果若有差异，要先排查实现、依赖和平台的各自影响；这不替代 Windows GUI 交互和工作流验收。原版构建和测试工具只用于开发时比对，程序运行时不依赖它们。

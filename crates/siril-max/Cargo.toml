@@ -13,3 +13,4 @@ siril-core = { path = "../siril-core" }
 gpui = { package = "gpui-pre", version = "=0.3.8", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.8" }
 image = { version = "=0.25.10", default-features = false }
+resvg = { version = "=0.46.0", default-features = false }

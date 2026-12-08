@@ -3,6 +3,8 @@
 
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod siril_assets;
 
 #[cfg(windows)]
 fn main() {

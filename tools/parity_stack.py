@@ -151,6 +151,28 @@ def geometry_fixture(path, bitpix, rgb):
     return GEOMETRY_COMMANDS
 
 
+PIXEL_COMMANDS = {
+    "offset": "offset -12001.9", "clip": "offset 65535",
+    "nozero": "nozero 53", "fill": "fill 216",
+    "region": "fill 147 1 0 2 2",
+}
+
+
+def pixel_fixture(path, bitpix, rgb):
+    geometry_image(path, bitpix, rgb)
+    source = path / "source.fit"
+    raw = bytearray(source.read_bytes())
+    zero = {8: b"\x00", 16: struct.pack(">h", -32768), -32: struct.pack(">f", 0.)}[bitpix]
+    raw[BLOCK:BLOCK + len(zero)] = zero
+    if bitpix == -32:
+        raw[BLOCK + 4:BLOCK + 8] = struct.pack(">f", -0.25)
+    source.write_bytes(raw)
+    lines = ["requires 0.99.11", "set32bits"]
+    for name, command in PIXEL_COMMANDS.items():
+        lines.extend(["load source.fit", command, f"save {name}.fit"])
+    (path / "stack.ssf").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def error_fixture(path, name):
     geometry_image(path, 16, False)
     script, _ = GEOMETRY_ERRORS[name]
@@ -231,7 +253,151 @@ def compare_registration(reference_path, candidate_path, name):
             "shift_tolerance_px": SHIFT_TOLERANCE_PX}
 
 
+CLI_CASES = {
+    "version": (["--version"], None),
+    "version-short": (["-v"], None),
+    "format": (["--format"], None),
+    "format-short": (["-f"], None),
+    "relative-script": (["-d", "data", "-s", "task.ssf"], None),
+    "relative-script-no-fallback": (["-i", "default.cfg", "--directory=data", "--script=root-only.ssf"], None),
+    "stdin": (["-d", "data", "-s", "-"], "requires 0.99.11\nclose\n"),
+    "initfile-output-bit-depth": (["-i", "precision.cfg", "-d", "data", "-s", "average.ssf"], None),
+    "initfile-default-bit-depth": (["-i", "default.cfg", "-d", "data", "-s", "average.ssf"], None),
+    "initfile-requires-override": (["--initfile=relaxed.cfg", "-d", "data", "-s", "relaxed.ssf"], None),
+    "initfile-default-requires": (["-i", "default.cfg", "-d", "data", "-s", "relaxed.ssf"], None),
+    "initfile-missing-fallback": (["-i", "absent.cfg", "-d", "data", "-s", "relaxed.ssf"], None),
+    "initfile-invalid-fallback": (["-i", "malformed.cfg", "-d", "data", "-s", "relaxed.ssf"], None),
+}
+
+
+MISSING_SCRIPT_CASE = "relative-script-no-fallback"
+MISSING_SCRIPT_DIAGNOSTIC = "File [root-only.ssf] does not exist (from CWD, use absolute path?)"
+
+
+def cli_fixture(path, name):
+    data = path / "data"
+    data.mkdir()
+    for relative, text in {
+        "task.ssf": "requires 0.99.11\nroot_command_must_not_run\n",
+        "root-only.ssf": "requires 0.99.11\nload frame_00001.fit\nsave fallback-must-not-run.fit\n",
+        "data/task.ssf": "requires 0.99.11\nload frame_00001.fit\nsave picked.fit\n",
+        "data/average.ssf": "requires 0.99.11\nstack frame_ mean w 0 0 -nonorm -out=average.fit\n",
+        "data/relaxed.ssf": "close\n",
+        "precision.cfg": 'misc-settings: { FITS_type = 0; check_requires = true; extension = ".fit"; };\n',
+        "relaxed.cfg": "misc-settings: { FITS_type = 1; check_requires = false; };\n",
+        "default.cfg": "// Use default preferences\n",
+        "malformed.cfg": "misc-settings: { FITS_type = 0;\n",
+        "data/frame_.seq": "S 'frame_' 1 2 2 5 0 3\nL 1\nI 1 1\nI 2 1\n",
+    }.items():
+        (path / relative).write_text(text, encoding="utf-8")
+    for i in range(1, 3):
+        write_fit(data / f"frame_{i:05}.fit", [
+            ("SIMPLE", "T"), ("BITPIX", "16"), ("NAXIS", "2"), ("NAXIS1", "17"), ("NAXIS2", "13"),
+            ("BZERO", "32768"), ("BSCALE", "1"),
+        ], struct.pack(">221h", *(i * 103 + p * 3 for p in range(221))))
+    if name == MISSING_SCRIPT_CASE:
+        # The trap can save a product if executed from either directory.
+        (path / "frame_00001.fit").write_bytes((data / "frame_00001.fit").read_bytes())
+    if name.startswith("initfile-") and name.endswith("-fallback"):
+        config = path / "config" / "siril"
+        config.mkdir(parents=True)
+        (config / "siril.config").write_bytes((path / "relaxed.cfg").read_bytes())
+
+
+def isolated_invocation(exe, directory, prefix):
+    env = os.environ.copy()
+    config = directory / "config"
+    if prefix:
+        return prefix + ["env", "LC_ALL=C.UTF-8", f"XDG_CONFIG_HOME={wsl_path(prefix, config)}", str(exe)], env
+    env.update({"XDG_CONFIG_HOME": str(config), "APPDATA": str(config), "LOCALAPPDATA": str(config)})
+    return [str(exe)], env
+
+
+def cli_run(exe, directory, name, prefix=None):
+    args, stdin = CLI_CASES[name]
+    command, env = isolated_invocation(exe, directory, prefix)
+    if prefix:
+        # Ensure a relative script and configuration are resolved from this
+        # directory even when the WSL launcher does not translate its CWD.
+        cwd = wsl_path(prefix, directory)
+        command = prefix[:3] + ["--cd", cwd, "--exec"] + command[len(prefix):]
+    before = {p for p in directory.rglob("*") if p.is_file()} if name == MISSING_SCRIPT_CASE else None
+    result = subprocess.run(command + args, cwd=directory, env=env, capture_output=True,
+                            input=stdin, text=True, encoding="utf-8", errors="replace", timeout=30)
+    observation = {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+    if before is not None:
+        observation["new_files"] = sorted(p.relative_to(directory).as_posix()
+                                          for p in directory.rglob("*") if p.is_file() and p not in before)
+    return observation
+
+
+def cli_compare(name, old, new, reference_run, candidate_run):
+    failure = {
+        MISSING_SCRIPT_CASE: MISSING_SCRIPT_DIAGNOSTIC,
+        "initfile-default-requires": 'The "requires" command is missing at the top of the script file.',
+    }.get(name)
+    expected_code = 1 if failure else 0
+    result = {"pass": False, "expected_exit_code": expected_code,
+              "reference_exit_code": reference_run["exit_code"], "candidate_exit_code": candidate_run["exit_code"]}
+    exit_ok = all(run["exit_code"] == expected_code for run in (reference_run, candidate_run))
+    if name.startswith(("version", "format")):
+        result.update(reference_stdout=reference_run["stdout"], candidate_stdout=candidate_run["stdout"])
+        if name.startswith("format"):
+            def formats(stdout):
+                return [line for line in stdout.splitlines() if "\t(" in line]
+            source, candidate = (formats(run["stdout"]) for run in (reference_run, candidate_run))
+            result["missing_formats"] = [line.split("\t")[0] for line in source if line not in candidate]
+            result["extra_formats"] = [line.split("\t")[0] for line in candidate if line not in source]
+            result["common_rows_match"] = candidate == [line for line in source if line in candidate]
+        result["pass"] = exit_ok and reference_run["stdout"] == candidate_run["stdout"] and not any(
+            run["stderr"] for run in (reference_run, candidate_run))
+    elif failure:
+        result["diagnostic_match"] = all(failure in run["stdout"] + run["stderr"]
+                                         for run in (reference_run, candidate_run))
+        result["pass"] = exit_ok and result["diagnostic_match"]
+        if name == MISSING_SCRIPT_CASE:
+            candidate_log = candidate_run["stdout"] + candidate_run["stderr"]
+            reference_log = reference_run["stdout"] + reference_run["stderr"]
+            result["missing_script_check"] = {
+                "root_only_fixture": (new / "root-only.ssf").is_file()
+                                     and not (new / "data/root-only.ssf").exists(),
+                "diagnostic_exact": candidate_run["stderr"].strip() == failure,
+                "no_script_execution": ("Running command:" not in candidate_log
+                                        and "Script execution finished" not in candidate_log),
+                "new_files": candidate_run["new_files"],
+                "pinned_reference_defect": (
+                    "GError set over the top of a previous GError or uninitialized memory" in reference_log
+                    and "/data/root-only.ssf" in reference_log.replace("\\", "/")
+                ),
+            }
+            check = result["missing_script_check"]
+            result["pass"] = (result["pass"] and check["root_only_fixture"] and check["diagnostic_exact"]
+                              and check["no_script_execution"] and not check["new_files"])
+    elif name in ("relative-script", "initfile-output-bit-depth", "initfile-default-bit-depth"):
+        expected_bitpix = -32 if name == "initfile-default-bit-depth" else 16
+        filename = "picked.fit" if name == "relative-script" else "average.fit"
+        result["expected_bitpix"] = expected_bitpix
+        a, b = (folder / "data" / filename for folder in (old, new))
+        if not a.is_file() or not b.is_file():
+            result["files_present"] = {"reference": a.is_file(), "candidate": b.is_file()}
+        else:
+            images = read_fit(a), read_fit(b)
+            fits = compare(*images)
+            result.update(fits=fits)
+            result["pass"] = exit_ok and fits["pass"] and all(image[0][1] == expected_bitpix for image in images)
+    else:
+        result["script_finished"] = all("Script execution finished successfully." in run["stdout"]
+                                        for run in (reference_run, candidate_run))
+        result["pass"] = exit_ok and result["script_finished"]
+    if not result["pass"]:
+        result.update(reference_run=reference_run, candidate_run=candidate_run)
+    return result
+
+
 def suites_for(suite):
+    if suite in ("cli", "all"):
+        for name in CLI_CASES:
+            yield "cli-" + name, cli_fixture, (name,), [name]
     if suite in ("stack", "all"):
         for floating, rgb, byte in ((False, False, True), (False, False, False), (True, False, False),
                                      (False, True, False), (True, True, False)):
@@ -248,12 +414,23 @@ def suites_for(suite):
             yield "geometry-" + label, geometry_fixture, (bitpix, rgb), GEOMETRY_COMMANDS
         for name in GEOMETRY_ERRORS:
             yield f"error-{name}", error_fixture, (name,), [name]
+    if suite in ("pixel", "all"):
+        for label, bitpix, rgb in (("uint8", 8, False), ("uint16-rgb", 16, True), ("float32", -32, False)):
+            yield "pixel-" + label, pixel_fixture, (bitpix, rgb), PIXEL_COMMANDS
     if suite in ("registration", "all"):
         for method in REGISTRATION_METHODS:
             yield f"registration-{method}", registration_fixture, (method,), registration_cases(method)
+    if suite in ("camera", "all"):
+        for name in extra.CAMERA_SAMPLES:
+            yield f"camera-{name.rsplit('.', 1)[1]}", extra.camera_fixture, (name,), [
+                "camera_00001" if name.endswith(".heic") else "imported"]
     if suite in ("formats", "all"):
         for extension in extra.FORMATS:
             yield f"format-{extension}", extra.format_fixture, (extension,), ["imported"]
+        for channels in (1, 3):
+            yield f"format-pic-{channels}ch", extra.pic_fixture, (channels,), ["imported"]
+        for variant in extra.JPEG_VARIANTS:
+            yield f"format-jpeg-{variant}", extra.format_fixture, ("jpeg", variant), ["imported"]
         for variant in extra.SER_FORMATS:
             yield f"format-ser-{variant}", extra.ser_fixture, (variant,), ["integration"]
         yield "format-convert-fits", extra.conversion_fixture, (write_fit,), [
@@ -269,21 +446,25 @@ def wsl_path(prefix, path):
                                    text=True, encoding="utf-8", timeout=15).strip()
 
 
-def run(exe, directory, cases, reference=False, prefix=None, expected_error=None, keep_failure=False):
+def run(exe, directory, cases, reference=False, prefix=None, expected_error=None,
+        keep_failure=False, shipped=False):
     where = wsl_path(prefix, directory) if prefix else str(directory)
     sep = "/" if prefix else os.sep
-    args = [str(exe)] if not prefix else prefix + ["env", "LC_ALL=C.UTF-8", str(exe)]
+    args, env = isolated_invocation(exe, directory, prefix)
     if reference:
         # An absent config triggers Siril's fallback to the user's settings.
         (directory / "reference.conf").write_text("// Use upstream defaults.\n", encoding="utf-8")
         args += ["-i", where + sep + "reference.conf"]
     args += ["-d", where, "-s", where + sep + "stack.ssf"]
-    result = subprocess.run(args, cwd=directory, capture_output=True, text=True,
+    result = subprocess.run(args, cwd=directory, env=env, capture_output=True, text=True,
                             encoding="utf-8", errors="replace", timeout=180)
     if expected_error:
         return {"exit_code": result.returncode,
                 "diagnostic": expected_error in result.stdout + result.stderr,
                 "no_output": not (directory / "unexpected.fit").exists()}
+    if shipped:
+        return {"exit_code": result.returncode, "stdout": result.stdout, "stderr": result.stderr,
+                "final_outputs": sorted(p.stem for p in directory.glob('*.fit') if p.is_file())}
     if keep_failure:
         return {"exit_code": result.returncode,
                 "diagnostic": (result.stdout[-1800:] + result.stderr[-600:]) if result.returncode else None,
@@ -355,11 +536,90 @@ def compare(reference, candidate):
             "pixel_tolerance": tol, "metadata_differences": metadata}
 
 
+def shipped_runtime(run_result, failure, expected_outputs):
+    # Match the last script error, not a mention buried in progress output.
+    streams = [re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', run_result[k]) for k in ('stdout', 'stderr')]
+    errors = [match for stream in streams for match in re.finditer(
+        r"^.*?Error in line (\d+): ([^\r\n]+)", stream, re.M)]
+    error = errors[-1] if errors else None
+    line = int(error[1]) if error else None
+    expected_line = failure[0] if failure else None
+    expected_code = 1 if failure else 0
+    diagnostic_ok = error is None
+    if failure and line == expected_line:
+        filename = failure[1]
+        upstream_message = f'File [{filename}] does not exist.'
+        # The oracle reports the filename on the line before the load error.
+        preceding = error.string[:error.start()].rstrip().rpartition('\n')[2]
+        diagnostic_ok = error[2].strip() == "'load'." and upstream_message in preceding
+        # Also accept a single diagnostic that names the missing file.
+        diagnostic_ok |= upstream_message in error[2]
+    files = run_result['final_outputs']
+    return {'pass': (run_result['exit_code'] == expected_code and diagnostic_ok
+                     and files == sorted(expected_outputs)),
+            'exit_code': run_result['exit_code'], 'expected_exit_code': expected_code,
+            'error_line': line, 'expected_error_line': expected_line,
+            'diagnostic': error[2] if error else None, 'diagnostic_match': diagnostic_ok,
+            'expected_missing_file': failure[1] if failure else None,
+            'final_outputs': files, 'expected_final_outputs': sorted(expected_outputs)}
+
+
+def shipped_fits(name, old, new):
+    present = {'reference': output_present(old, name), 'candidate': output_present(new, name)}
+    if not all(present.values()):
+        return {'pass': False, 'present': present}
+    try:
+        return {**compare(read_fit(old / (name + '.fit')), read_fit(new / (name + '.fit'))),
+                'present': present}
+    except (OSError, ValueError, KeyError, struct.error) as fault:
+        return {'pass': False, 'present': present, 'error': str(fault)}
+
+
+def shipped_comparison(script, cases, reference_run, candidate_run, old, new):
+    failure = extra.SHIPPED_EXPECTED_FAILURE.get(script)
+    finals = [name for name in cases if not name.startswith('process/')]
+    runtime = {'reference': shipped_runtime(reference_run, failure, finals),
+               'candidate': shipped_runtime(candidate_run, failure, finals)}
+    runtime_pass = all(item['pass'] for item in runtime.values())
+    results = {}
+    for name in cases:
+        fits = shipped_fits(name, old, new)
+        results[name] = {'pass': fits['pass'] and runtime_pass, 'fits': fits, 'runtime': runtime}
+    return results
+
+
+def netpbm_source_check(source, candidate):
+    # Independent decoding of the known P5/P6 fixture, not output from either
+    # Siril binary. Compare to planar, bottom-up FITS storage at zero tolerance.
+    from PIL import Image
+
+    with Image.open(source) as image:
+        width, height = image.size
+        bands = len(image.getbands())
+        raw = image.tobytes()
+    shape = (width, height, bands) if bands > 1 else (width, height)
+    expected = [raw[(y * width + x) * bands + band]
+                for band in range(bands) for y in reversed(range(height)) for x in range(width)]
+    actual_layout, header, actual = candidate
+    layout_ok = actual_layout == (shape, 8)
+    different = sum(a != b for a, b in zip(expected, actual)) if layout_ok else None
+    row_order = header.get("ROWORDER")
+    return {"pass": layout_ok and different == 0 and row_order == "TOP-DOWN",
+            "layout_match": layout_ok, "different_pixels": different, "roworder": row_order}
+
+
+def camera_codec_digest(candidate):
+    module = candidate.with_name("siril-camera-codecs-v1.dll")
+    return hashlib.sha256(module.read_bytes()).hexdigest() if module.is_file() else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("stack", "calibration", "dark", "geometry", "registration", "formats", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "dark", "geometry", "pixel", "registration", "formats", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
+    parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
+    parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--reference", type=Path, help=f"upstream siril-cli reporting {BASELINE}")
     mode.add_argument("--candidate-only", action="store_true", help="smoke test only; reports no parity pass")
@@ -367,17 +627,28 @@ def main():
                       help="Linux test oracle in a named WSL distribution")
     args = parser.parse_args()
     candidate = args.candidate.resolve(strict=True)
-    if args.suite == "shipped" and not args.upstream:
+    suites = list(suites_for(args.suite))
+    if args.group:
+        missing = set(args.group) - {suite[0] for suite in suites}
+        if missing:
+            parser.error(f"unrecognized groups for --suite {args.suite}: {sorted(missing)}")
+        suites = [suite for suite in suites if suite[0] in args.group]
+    if not args.upstream and (args.suite == "shipped" or
+                              (args.group and any(suite[1] is extra.shipped_fixture for suite in suites))):
         parser.error("--suite shipped requires --upstream")
     if args.upstream and subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=args.upstream,
                                                 text=True).strip() != REVISION:
         parser.error(f"--upstream must be at {REVISION}")
+    if not args.camera_fixtures and (args.suite == "camera" or
+                                    (args.group and any(suite[1] is extra.camera_fixture for suite in suites))):
+        parser.error("--suite camera requires --camera-fixtures")
     reference = args.reference.resolve(strict=True) if args.reference else None
     prefix = None
     if args.reference_wsl:
         distro, reference = args.reference_wsl
         prefix = ["wsl.exe", "-d", distro, "--exec"]
     provenance = None
+    candidate_digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
     if reference:
         version = subprocess.check_output((prefix or []) + [str(reference), "--version"], text=True,
                                           encoding="utf-8", errors="replace", timeout=20)
@@ -388,37 +659,71 @@ def main():
                                              text=True, timeout=20).split()[0]
         else:
             digest = hashlib.sha256(reference.read_bytes()).hexdigest()
+        if digest == candidate_digest:
+            parser.error("the reference and candidate are the same executable")
         provenance = {"reported_version": version.strip(), "sha256": digest,
                       "execution": "wsl" if prefix else "native"}
     report = {"reference": provenance, "mode": "comparison" if reference else "candidate smoke",
-              "candidate_sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
+              "candidate_sha256": candidate_digest,
+              "camera_codec_sha256": camera_codec_digest(candidate),
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-              "fixture_sha256": hashlib.sha256(Path(extra.__file__).read_bytes()).hexdigest(), "cases": {}}
+              "fixture_sha256": hashlib.sha256(Path(extra.__file__).read_bytes()).hexdigest(),
+              "cases": {}, "shipped_stages": {}}
     with tempfile.TemporaryDirectory(prefix="siril-parity-") as tmp:
-        for label, generate, fixture_args, cases in suites_for(args.suite):
-            if generate is extra.shipped_fixture:
+        for label, generate, fixture_args, cases in suites:
+            script = fixture_args[0] if generate is extra.shipped_fixture else None
+            if script:
                 if not args.upstream:
                     continue
                 fixture_args = (*fixture_args, args.upstream, write_fit)
+            if generate is extra.camera_fixture:
+                if not args.camera_fixtures:
+                    continue
+                fixture_args = (*fixture_args, args.camera_fixtures)
             group = report["cases"][label] = {}
             new = Path(tmp) / (label + "-candidate")
             new.mkdir()
             error = GEOMETRY_ERRORS[fixture_args[0]][1] if generate is error_fixture else None
-            keep_failure = label.startswith(("format-", "shipped-"))
+            keep_failure = label.startswith(("format-", "camera-"))
             try:
                 generate(new, *fixture_args)
-                candidate_run = run(candidate, new, cases, expected_error=error, keep_failure=keep_failure)
+                if generate is cli_fixture:
+                    name = fixture_args[0]
+                    candidate_run = cli_run(candidate, new, name)
+                    if reference:
+                        old = Path(tmp) / (label + "-reference")
+                        old.mkdir()
+                        generate(old, *fixture_args)
+                        group[name] = cli_compare(name, old, new, cli_run(reference, old, name, prefix), candidate_run)
+                    else:
+                        group[name] = {"candidate": candidate_run}
+                    continue
+                candidate_run = run(candidate, new, cases, expected_error=error,
+                                    keep_failure=keep_failure, shipped=bool(script))
                 if reference:
                     old = Path(tmp) / (label + "-reference")
                     old.mkdir()
                     generate(old, *fixture_args)
                     reference_run = run(reference, old, cases, reference=True, prefix=prefix, expected_error=error,
-                                        keep_failure=keep_failure)
+                                        keep_failure=keep_failure, shipped=bool(script))
+                    if script:
+                        group.update(shipped_comparison(script, cases, reference_run, candidate_run, old, new))
+                        report['shipped_stages'][script] = {
+                            name: shipped_fits(name, old, new) for name in extra.osc_stages(script)
+                        }
+                        continue
                     if keep_failure and (candidate_run['exit_code'] or reference_run['exit_code'] or
                                          candidate_run['outputs'] != list(cases) or reference_run['outputs'] != list(cases)):
                         for name in cases:
                             group[name] = {"pass": False, "reference": reference_run, "candidate": candidate_run}
                         continue
+                    # Compare a second independent PNM reference run: this
+                    # detects nondeterministic pixels on the pinned loader.
+                    repeat = None
+                    if label in ("format-pgm", "format-ppm"):
+                        repeat = read_fit(old / "imported.fit")
+                        (old / "imported.fit").unlink()
+                        run(reference, old, cases, reference=True, prefix=prefix)
                     if error:
                         group[cases[0]] = {"pass": reference_run == candidate_run and reference_run == {
                             "exit_code": 1, "diagnostic": True, "no_output": True},
@@ -442,9 +747,43 @@ def main():
                                         data = subprocess.check_output(prefix + ["python3", "-c",
                                             "import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())",
                                             wsl_path(prefix, old) + "/" + name + ".fit"], timeout=20)
-                                    group[name] = compare(read_fit(ref_file, data), read_fit(new / (name + ".fit")))
+                                    reference_image = read_fit(ref_file, data)
+                                    candidate_image = read_fit(new / (name + ".fit"))
+                                    result = compare(reference_image, candidate_image)
+                                    if generate is extra.pic_fixture and result["pass"]:
+                                        for key in ("XBINNING", "YBINNING", "DATE-OBS", "ROWORDER"):
+                                            a, b = reference_image[1].get(key), candidate_image[1].get(key)
+                                            if a != b:
+                                                result["metadata_differences"][key] = [a, b]
+                                        result["pass"] = not result["metadata_differences"]
+                                    if generate is extra.camera_fixture and result["pass"]:
+                                        for key in ("BAYERPAT", "INSTRUME", "ROWORDER", "XBINNING", "YBINNING",
+                                                    "ISOSPEED", "XPIXSZ", "YPIXSZ", "APERTURE", "FOCALLEN"):
+                                            a, b = reference_image[1].get(key), candidate_image[1].get(key)
+                                            if a is not None and b is not None and key not in ("BAYERPAT", "INSTRUME", "ROWORDER"):
+                                                if math.isclose(float(a), float(b), rel_tol=1e-7, abs_tol=0):
+                                                    continue
+                                            if a != b:
+                                                result["metadata_differences"][key] = [a, b]
+                                        result["pass"] = not result["metadata_differences"]
+                                    if repeat is not None:
+                                        self_check = compare(repeat, reference_image)
+                                        result["reference_repeat"] = self_check
+                                        result["pass"] &= self_check["pass"]
+                                        result["candidate_source_check"] = netpbm_source_check(
+                                            new / ("source." + fixture_args[0]), candidate_image)
+                                    group[name] = result
                             except (OSError, ValueError, struct.error) as fault:
                                 group[name] = {"pass": False, "error": str(fault)}
+                elif script:
+                    runtime = shipped_runtime(candidate_run, extra.SHIPPED_EXPECTED_FAILURE.get(script),
+                                              [name for name in cases if not name.startswith('process/')])
+                    for name in cases:
+                        if runtime['pass'] and output_present(new, name):
+                            group[name] = {'opened': True, 'layout': read_fit(new / (name + '.fit'))[0]}
+                        else:
+                            group[name] = {'pass': False, 'runtime': runtime,
+                                           'output_present': output_present(new, name)}
                 elif error:
                     group[cases[0]] = candidate_run
                 elif keep_failure and (candidate_run['exit_code'] or candidate_run['outputs'] != list(cases)):

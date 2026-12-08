@@ -36,6 +36,8 @@ def comparison_cases(path, candidate):
         raise ValueError('not a fixed-version comparison report (smoke results do not count)')
     if candidate is None or report.get('candidate_sha256') != sha256(candidate):
         raise ValueError('comparison report does not match --candidate binary')
+    if report.get('camera_codec_sha256') != stack.camera_codec_digest(candidate):
+        raise ValueError('comparison report does not match the companion camera codec DLL')
     if report.get('harness_sha256') != sha256(Path(stack.__file__)):
         raise ValueError('comparison report is stale: the comparison harness changed')
     if report.get('fixture_sha256') != sha256(Path(stack.extra.__file__)):
@@ -64,7 +66,16 @@ def inventory_rows(inventory, implemented):
 
 def case_row(group, name, fixture):
     links = ['flag/directory', 'flag/script', 'command/requires']
-    if fixture is stack.error_fixture:
+    if fixture is stack.cli_fixture:
+        args, stdin = stack.CLI_CASES[name]
+        aliases = {"-d": "directory", "-s": "script", "-i": "initfile", "-f": "format", "-v": "version"}
+        flags = [aliases.get(arg.split("=")[0], arg.split("=")[0].removeprefix("--"))
+                 for arg in args if arg.startswith("-") and arg != "-"]
+        links = [f"flag/{flag}" for flag in flags]
+        behavior = " ".join(args) + ("; supply a script over stdin" if stdin else "")
+        criterion = ("Match the pinned exit code and format/version output, script completion, "
+                     "expected diagnostic or exact FITS product as applicable.")
+    elif fixture is stack.error_fixture:
         script, diagnostic = stack.GEOMETRY_ERRORS[name]
         links += ['command/' + script.splitlines()[-1].split()[0].lower()]
         if script.startswith('load '):
@@ -75,8 +86,12 @@ def case_row(group, name, fixture):
         if fixture is stack.extra.shipped_fixture:
             script = group.removeprefix('shipped-') + '.ssf'
             links += [f'script/{script}']
-            behavior = f'Run unmodified {script}; compare {name}.fit'
-        elif fixture is stack.extra.format_fixture:
+            stage = 'intermediate' if name.startswith('process/') else 'final'
+            behavior = f'Run unmodified {script}; compare {stage} FITS: {name}.fit'
+        elif fixture is stack.extra.camera_fixture:
+            links += ['command/convert'] if group == 'camera-heic' else ['command/load', 'command/save']
+            behavior = f"Import pinned {group.removeprefix('camera-')} camera fixture and compare FITS samples and camera metadata"
+        elif fixture in (stack.extra.format_fixture, stack.extra.pic_fixture):
             links += ['command/load', 'command/save']
             behavior = f"Import {group.removeprefix('format-')} image and save as FITS"
         elif fixture is stack.extra.conversion_fixture:
@@ -87,6 +102,8 @@ def case_row(group, name, fixture):
         elif fixture is stack.extra.dark_fixture:
             links += ['command/preprocess']
             behavior = 'Preprocess FITS with master dark, bias, flat and default hot-pixel correction'
+            if 'equalized' in group:
+                behavior += '; equalize the CFA flat before normalizing it'
         elif fixture is stack.extra.ser_fixture:
             links += ['command/stack', 'command/set32bits']
             behavior = f"Sum frames from {group.removeprefix('format-ser-')} SER and save as FITS"
@@ -96,6 +113,10 @@ def case_row(group, name, fixture):
             if name == 'integration':
                 links += ['command/stack']
                 behavior += '; stack registered frames with sum'
+        elif fixture is stack.pixel_fixture:
+            command = stack.PIXEL_COMMANDS[name]
+            links += ['command/load', 'command/save', 'command/' + command.split()[0]]
+            behavior = 'load FITS; ' + command + '; save FITS'
         elif fixture is stack.geometry_fixture:
             links += ['command/load', 'command/save', f'command/{name}']
             behavior = 'load FITS; ' + stack.GEOMETRY_COMMANDS[name] + '; save FITS (no WCS)'
@@ -118,7 +139,33 @@ def case_row(group, name, fixture):
             'criterion': criterion, 'status': 'not_run'}
 
 
-def build(inventory, manifest, results):
+def accepted_deviation(approval, reference, evidence):
+    if (approval is None or reference is None or reference['sha256'] != approval['reference_sha256']
+            or evidence.get('pass') is not False):
+        return False
+    if approval['check'] == 'missing-relative-script':
+        check = evidence.get('missing_script_check') or {}
+        return (reference.get('execution') == 'wsl'
+                and evidence.get('reference_exit_code') == 139
+                and evidence.get('candidate_exit_code') == 1
+                and check.get('pinned_reference_defect') is True
+                and check.get('root_only_fixture') is True
+                and check.get('diagnostic_exact') is True
+                and check.get('no_script_execution') is True
+                and check.get('new_files') == [])
+    if approval['check'] != 'pnm-source':
+        raise ValueError(f"unknown deviation check: {approval['check']}")
+    source = evidence.get('candidate_source_check') or {}
+    return (evidence.get('pixel_tolerance') == 0
+            and evidence.get('metadata_differences') == {}
+            and source.get('pass') is True
+            and source.get('layout_match') is True
+            and source.get('different_pixels') == 0
+            and source.get('roworder') == 'TOP-DOWN')
+
+
+def build(inventory, manifest, results, reference=None):
+    approvals = manifest.get('approved_deviations', {})
     implemented = set(manifest['partly_implemented'])
     entries = list(inventory_rows(inventory, implemented))
     lookup = {row['id']: row for row in entries}
@@ -135,12 +182,19 @@ def build(inventory, manifest, results):
                     raise ValueError(f"missing boolean comparison verdict for {row['id']}")
                 row['status'] = 'passed' if evidence['pass'] else 'failed'
                 row['evidence'] = evidence
+                approval = approvals.get(row['id'])
+                if accepted_deviation(approval, reference, evidence):
+                    row['status'] = 'approved_deviation'
+                    row['approval'] = approval
             for parent in row['links']:
                 lookup[parent].setdefault('cases', []).append(row['id'])
             cases.append(row)
     unexpected = {(group, name) for group, rows in results.items() for name in rows} - declared
     if unexpected:
         raise ValueError(f'unknown comparison cases: {sorted(unexpected)}')
+    unknown_approvals = approvals.keys() - {row['id'] for row in cases}
+    if unknown_approvals:
+        raise ValueError(f"unknown approved deviations: {sorted(unknown_approvals)}")
     for entry in entries:
         if any(case['status'] == 'passed' and entry['id'] in case['links'] for case in cases):
             entry['status'] = 'partial'  # A linked fixture proves only that fixture, not the entire entry.
@@ -162,13 +216,13 @@ def main():
     args = parser.parse_args()
     try:
         results, reference = comparison_cases(args.report, args.candidate)
-        rows = build(collect(args.upstream), json.loads(MANIFEST.read_text(encoding='utf-8')), results)
+        rows = build(collect(args.upstream), json.loads(MANIFEST.read_text(encoding='utf-8')), results, reference)
     except (ValueError, TypeError, KeyError, OSError) as error:
         parser.error(str(error))
     counts = {}
     for kind in sorted({row['kind'] for row in rows}):
         counts[kind] = dict(sorted(Counter(row['status'] for row in rows if row['kind'] == kind).items()))
-    gate = all(row['status'] == 'passed' for row in rows)
+    gate = all(row['status'] in ('passed', 'approved_deviation') for row in rows)
     print(json.dumps({'revision': REVISION, 'reference': reference, 'summary': counts,
                       'release_gate': gate, 'items': rows}, ensure_ascii=True, indent=2))
     if args.require_all and not gate:

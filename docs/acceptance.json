@@ -1,11 +1,33 @@
 {
   "partly_implemented": [
-    "flag/directory", "flag/script",
+    "flag/directory", "flag/script", "flag/version", "flag/format", "flag/initfile",
     "command/cd", "command/close", "command/convert", "command/crop", "command/exit", "command/load",
-    "command/mirrorx", "command/mirrory", "command/preprocess", "command/register",
-    "command/requires", "command/rotatepi", "command/save", "command/set16bits",
+    "command/fill", "command/mirrorx", "command/mirrory", "command/nozero", "command/offset",
+    "command/preprocess", "command/register",
+    "command/requires", "command/rotatepi", "command/save", "command/seqextract_ha",
+    "command/seqextract_haoiii", "command/set16bits",
     "command/set32bits", "command/stack"
   ],
+  "approved_deviations": {
+    "compare/cli-relative-script-no-fallback/relative-script-no-fallback": {
+      "approved_by": "user",
+      "check": "missing-relative-script",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "The pinned WSL CLI crashes when the relative script is absent from -d. Accept exit 1 with the missing-file diagnostic, no fallback execution, and no new files."
+    },
+    "compare/format-pgm/imported": {
+      "approved_by": "user",
+      "check": "pnm-source",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "The pinned P5 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels."
+    },
+    "compare/format-ppm/imported": {
+      "approved_by": "user",
+      "check": "pnm-source",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "The pinned P6 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels."
+    }
+  },
   "requirements": [
     {
       "id": "scope/commands",
@@ -47,7 +69,7 @@
       "source": "src/core/preprocess.c; src/rt/rt_algo.cc; scripts/OSC_Preprocessing.ssf",
       "behavior": "Preprocess CFA data with darks, cosmetic correction, optimization, flat equalization and the reference demosaicing options.",
       "criterion": "Compare calibrated frames and metadata, then run the unmodified OSC scripts to final FITS output.",
-      "status": "not_implemented"
+      "status": "partial"
     },
     {
       "id": "scope/registration",
@@ -75,7 +97,7 @@
       "source": "src/algos/; src/filters/; src/core/command_list.h",
       "behavior": "Catalog post-processing entry points including stretch, background extraction, colour, deconvolution, photometry and pixel filters.",
       "criterion": "Each in-scope operation is checked with reference default, representative non-default, and invalid input cases.",
-      "status": "not_implemented"
+      "status": "partial"
     },
     {
       "id": "scope/shipped-workflows",

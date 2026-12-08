@@ -2703,6 +2703,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libjpeg-turbo-rs"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f35f0864a8c1af22a39ff24b3d78c099d16b6fd28aa691166c931b97302d865"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4540,6 +4549,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "image",
+ "libjpeg-turbo-rs",
+ "libloading",
  "rustfft",
  "statrs",
  "tempfile",
@@ -4552,6 +4563,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "resvg",
  "siril-core",
 ]
 

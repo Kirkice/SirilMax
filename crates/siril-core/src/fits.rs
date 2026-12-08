@@ -281,6 +281,18 @@ impl FitsImage {
         }
     }
 
+    pub(crate) fn from_signed_short(
+        width: u32,
+        height: u32,
+        channels: usize,
+        samples: Vec<f64>,
+    ) -> Self {
+        let mut image = Self::from_unsigned(width, height, channels, false, samples, &[]);
+        image.zero = 0.0;
+        image.set_card("BZERO", "0", "0");
+        image
+    }
+
     pub(crate) fn unscaled_integer(&self) -> bool {
         self.scale == 1.0
             && match self.bitpix {
@@ -304,7 +316,21 @@ impl FitsImage {
         samples: Vec<f64>,
         exposure: Option<f64>,
     ) -> Self {
-        let (width, height, channels) = (self.width, self.height, self.channels);
+        self.processed_layout(
+            (self.width, self.height, self.channels),
+            bitpix,
+            samples,
+            exposure,
+        )
+    }
+
+    pub(crate) fn processed_layout(
+        &self,
+        (width, height, channels): (u32, u32, usize),
+        bitpix: i32,
+        samples: Vec<f64>,
+        exposure: Option<f64>,
+    ) -> Self {
         let zero = if bitpix == 16 { 32768.0 } else { 0.0 };
         let mut cards = vec![
             make_card("SIMPLE", "T"),
@@ -387,6 +413,99 @@ impl FitsImage {
             samples,
             min_max,
         }
+    }
+
+    // Pixel operations from Siril src/core/siril.c (team free-astro).
+    pub(crate) fn offset_pixels(&mut self, level: i32) -> io::Result<()> {
+        let max = self.pixel_command_max()?;
+        let offset = level.clamp(-max, max) as f32;
+        if offset != 0.0 {
+            let float = self.unscaled_float();
+            let scaled = if float { offset / 65535.0 } else { offset };
+            let limit = if float { 1.0 } else { max as f32 };
+            for p in &mut self.samples {
+                *p = f64::from((*p as f32 + scaled).clamp(0.0, limit));
+            }
+            self.refresh_range();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace_zero_pixels(&mut self, level: i64) -> io::Result<()> {
+        let max = self.pixel_command_max()?;
+        if !(0..=i64::from(max)).contains(&level) {
+            return Err(invalid(format!(
+                "replacement value is out of range (0 - {max})"
+            )));
+        }
+        let float = self.unscaled_float();
+        let value = if float {
+            f64::from(level as f32 / 65535.0)
+        } else {
+            level as f64
+        };
+        for p in &mut self.samples {
+            if *p == 0.0 || (float && *p < 0.0) {
+                *p = value;
+            }
+        }
+        self.refresh_range();
+        Ok(())
+    }
+
+    pub(crate) fn fill_pixels(&mut self, level: i64, area: Option<[u32; 4]>) -> io::Result<()> {
+        let max = self.pixel_command_max()?;
+        let [x, y, w, h] = area.unwrap_or([0, 0, self.width, self.height]);
+        if x.checked_add(w).is_none_or(|r| r > self.width)
+            || y.checked_add(h).is_none_or(|b| b > self.height)
+        {
+            return Err(invalid("Wrong parameters."));
+        }
+        let limit = i64::from(max);
+        let value = if self.unscaled_float() {
+            f64::from(level as f32 * (1.0_f32 / 65535.0))
+        } else {
+            if !(0..=limit).contains(&level) {
+                return Err(invalid(format!(
+                    "Fill value must be in the range [0,{max}]"
+                )));
+            }
+            level as f64
+        };
+        let stride = self.width as usize;
+        let start = (self.height - y - h) as usize;
+        for plane in self.samples.chunks_exact_mut(stride * self.height as usize) {
+            for row in start..start + h as usize {
+                let from = row * stride + x as usize;
+                plane[from..from + w as usize].fill(value);
+            }
+        }
+        self.refresh_range();
+        Ok(())
+    }
+
+    fn pixel_command_max(&self) -> io::Result<i32> {
+        if self.has_extensions
+            || self.blank.is_some()
+            || !(self.unscaled_float() || (self.unscaled_integer() && !self.signed_short()))
+        {
+            return Err(unsupported(
+                "pixel operation requires unsigned 8/16-bit or unscaled float FITS",
+            ));
+        }
+        Ok(if self.bitpix == 8 { 255 } else { 65535 })
+    }
+
+    fn refresh_range(&mut self) {
+        self.min_max = self
+            .samples
+            .iter()
+            .copied()
+            .filter(|p| p.is_finite())
+            .fold(None, |range: Option<(f64, f64)>, p| {
+                Some(range.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
+            })
+            .unwrap_or((0.0, 0.0));
     }
 
     /// In-place pixel permutations follow Siril's FITS (bottom-up) axes.
@@ -504,6 +623,26 @@ impl FitsImage {
             *existing = card;
         } else {
             self.cards.insert(self.cards.len() - 1, card);
+        }
+    }
+
+    pub(crate) fn remove_bayer(&mut self) {
+        let bayer = ["BAYERPAT", "XBAYROFF", "YBAYROFF"];
+        self.header.retain(|key, _| !bayer.contains(&key.as_str()));
+        self.cards.retain(|card| {
+            !std::str::from_utf8(&card[..8]).is_ok_and(|key| bayer.contains(&key.trim_end()))
+        });
+    }
+
+    pub(crate) fn scale_pixel_size(&mut self, factor: f32) {
+        for key in ["XPIXSZ", "YPIXSZ"] {
+            if let Some(value) = self
+                .keyword(key)
+                .and_then(|value| value.parse::<f32>().ok())
+            {
+                let encoded = (value * factor).to_string();
+                self.set_card(key, &encoded, &encoded);
+            }
         }
     }
 
