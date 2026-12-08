@@ -6,6 +6,7 @@
 
 use crate::{
     fits::FitsImage,
+    normalization::{histogram_median, noise},
     registration_geometry::{self as geometry, Matrix, Point, Transform},
 };
 use std::{collections::BTreeMap, io};
@@ -39,98 +40,128 @@ pub(crate) fn detect(image: &FitsImage, layer: usize) -> io::Result<Vec<Star>> {
         let p = p.rem_euclid(period);
         p.min(period - p) as usize
     };
-    let mut kernel = [0.0_f32; 19];
+    // GaussianBlur chooses round(8*sigma+1) for the extracted floating layer.
+    const R: isize = 12;
+    let mut kernel = [0.0_f64; 25];
     for (i, weight) in kernel.iter_mut().enumerate() {
-        let d = i as f32 - 9.0;
+        let d = i as f64 - R as f64;
         *weight = (-d * d / 18.0).exp();
     }
-    let weight_sum: f32 = kernel.iter().sum();
-    kernel.iter_mut().for_each(|v| *v /= weight_sum);
-    let read = |x: usize, y: usize| {
-        let v = plane[y * w + x];
-        if v.is_finite() { v as f32 } else { 0.0 }
+    let weight_sum: f64 = kernel.iter().sum();
+    let kernel = kernel.map(|v| (v / weight_sum) as f32);
+    let convert = |v: f64| {
+        if v.is_finite() {
+            (v + if image.signed_short() { 32768.0 } else { 0.0 }) as f32
+        } else {
+            0.0
+        }
     };
+    let read = |x: usize, y: usize| convert(plane[y * w + x]);
     for y in 0..h {
         for x in 0..w {
             field[y * w + x] = kernel
                 .iter()
                 .enumerate()
-                .map(|(i, &a)| a * read(reflect(x as isize + i as isize - 9, w), y))
+                .map(|(i, &a)| a * read(reflect(x as isize + i as isize - R, w), y))
                 .sum();
         }
     }
-    let mut peak = 0.0_f32;
     for y in 0..h {
         for x in 0..w {
-            let v: f32 = kernel
-                .iter()
-                .enumerate()
-                .map(|(i, &a)| a * field[reflect(y as isize + i as isize - 9, h) * w + x])
-                .sum();
-            peak = peak.max(v);
-            smooth[y * w + x] = v;
+            smooth[y * w + x] = kernel[R as usize] * field[y * w + x];
+            for i in 1..=R {
+                smooth[y * w + x] += kernel[(R + i) as usize]
+                    * (field[reflect(y as isize - i, h) * w + x]
+                        + field[reflect(y as isize + i, h) * w + x]);
+            }
         }
     }
     drop(field);
-    let stride = plane.len().div_ceil(16_384);
-    let mut samples: Vec<f32> = plane
-        .iter()
-        .step_by(stride)
-        .filter(|p| p.is_finite())
-        .map(|&p| p as f32)
-        .collect();
-    if samples.is_empty() {
-        return Ok(Vec::new());
-    }
-    let midpoint = samples.len() / 2;
-    let background = *samples.select_nth_unstable_by(midpoint, f32::total_cmp).1;
+    let norm = match image.bitpix() {
+        8 => 255.0,
+        16 => 65535.0,
+        _ => 1.0,
+    };
+    let mut samples = Vec::new();
     samples
-        .iter_mut()
-        .for_each(|v| *v = (*v - background).abs());
-    let sigma = *samples.select_nth_unstable_by(midpoint, f32::total_cmp).1 * 1.4826;
-    let contrast = (5.0 * sigma)
-        .max((peak - background).abs() * 0.001)
-        .max(f32::MIN_POSITIVE);
-    let threshold = background + contrast;
+        .try_reserve_exact(plane.len())
+        .map_err(io::Error::other)?;
+    samples.extend(
+        plane
+            .iter()
+            .copied()
+            .map(convert)
+            .filter(|&p| p != 0.0)
+            .map(|p| p / norm),
+    );
+    let background = histogram_median(&samples, &mut Vec::new()) * norm;
+    drop(samples);
+    let contrast = 5.0 * noise(plane, w, convert);
+    let threshold = (f64::from(background) + contrast) as f32;
     let radius = 10.min((w.min(h) - 1) / 2);
-    let mut stars = Vec::new();
-    for y in radius..h - radius {
-        for x in radius..w - radius {
-            let p = smooth[y * w + x];
-            if p <= threshold {
+    let mut candidates = Vec::new();
+    // Walk from the top row as in peaker(). Ties favor the peak first in
+    // this traversal. Once a maximum is found, skip its right-hand radius.
+    for y in (radius..h - radius).rev() {
+        let mut x = radius;
+        while x < w - radius {
+            let cx = x;
+            x += 1;
+            let p = smooth[y * w + cx];
+            if p <= threshold || p >= norm {
                 continue;
             }
-            let strongest = (y - radius..=y + radius).all(|yy| {
-                (x - radius..=x + radius).all(|xx| {
+            let mut neighbors = 0.0_f64;
+            let strongest = (y - radius..=y + radius).rev().all(|yy| {
+                (cx - radius..=cx + radius).all(|xx| {
+                    if (yy, xx) == (y, cx) {
+                        return true;
+                    }
                     let q = smooth[yy * w + xx];
-                    q < p || (q == p && (yy, xx) >= (y, x))
+                    neighbors += f64::from(q);
+                    q < p || (q == p && (yy < y || (yy == y && xx > cx)))
                 })
             });
             if !strongest {
                 continue;
             }
+            x += radius;
             let mut inner = 0.0_f64;
-            let mut outer = 0.0_f64;
-            let mut n = 0;
-            let mut all_high = true;
-            for yy in y - radius..=y + radius {
-                for xx in x - radius..=x + radius {
-                    let q = smooth[yy * w + xx];
-                    if yy.abs_diff(y) <= 1 && xx.abs_diff(x) <= 1 {
-                        inner += f64::from(q);
-                        all_high &= q > threshold;
-                    } else {
-                        outer += f64::from(q);
-                        n += 1;
+            let all_high = (y - 1..=y + 1).rev().all(|yy| {
+                (cx - 1..=cx + 1).all(|xx| {
+                    if (yy, xx) == (y, cx) {
+                        return true;
                     }
-                }
-            }
-            if !all_high || inner / 9.0 - outer / f64::from(n) <= f64::from(contrast) {
+                    let q = smooth[yy * w + xx];
+                    inner += f64::from(q);
+                    q > threshold
+                })
+            });
+            if !all_high {
                 continue;
             }
-            if let Some(mut star) = fit_star(plane, w, x, y, radius, outer / f64::from(n)) {
-                (star.x, star.y) = matching_point((star.x, star.y), h);
-                stars.push(star);
+            let outer = (neighbors - inner) / (((2 * radius + 1).pow(2) - 9) as f64);
+            let signal = (inner + f64::from(p)) / 9.0;
+            if signal - outer > contrast {
+                candidates.push((cx, y, outer as f32, signal as f32));
+                if candidates.len() == 100_000 {
+                    break;
+                }
+            }
+        }
+        if candidates.len() == 100_000 {
+            break;
+        }
+    }
+    candidates.sort_by(|a, b| b.3.total_cmp(&a.3));
+    let mut stars = Vec::new();
+    let zero = if image.signed_short() { 32768.0 } else { 0.0 };
+    for (x, y, background, _) in candidates {
+        if let Some(mut star) = fit_star(plane, w, x, y, radius, f64::from(background), zero) {
+            (star.x, star.y) = matching_point((star.x, star.y), h);
+            stars.push(star);
+            if stars.len() == 2000 {
+                break;
             }
         }
     }
@@ -163,6 +194,8 @@ mod tests {
     }
 }
 
+// Axis-aligned PSF window and initialization from Siril's PSF.c. X is
+// the matrix row and display Y is the column, both with 1-based coordinates.
 fn fit_star(
     plane: &[f64],
     w: usize,
@@ -170,129 +203,266 @@ fn fit_star(
     y: usize,
     radius: usize,
     background: f64,
+    zero: f64,
 ) -> Option<Star> {
-    let (mut flux, mut sx, mut sy, mut sxx, mut syy) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    let mut amplitude = 0.0_f64;
-    let mut samples = Vec::with_capacity(4 * radius * radius);
-    let radius = radius as isize;
-    // The reference extracts a half-open patch in display coordinates.
-    // Its Y axis runs opposite to FITS, so the inclusive end flips sides.
-    for dy in (1 - radius..=radius).rev() {
-        for dx in -radius..radius {
-            let index = (y as isize + dy) as usize * w + (x as isize + dx) as usize;
-            let pixel = plane[index];
-            if !pixel.is_finite() {
-                continue;
+    let n = radius * 2;
+    let at = |i: usize, j: usize| plane[(y + radius - j) * w + x - radius + i] + zero;
+    let mut samples = Vec::with_capacity(n * n);
+    let (mut mi, mut mj, mut maximum) = (0, 0, f64::NEG_INFINITY);
+    for i in 0..n {
+        for j in 0..n {
+            let value = at(i, j);
+            if !value.is_finite() {
+                return None;
             }
-            let intensity = (pixel - background).max(0.0);
-            amplitude = amplitude.max(intensity);
-            let (dx, dy) = (dx as f64, dy as f64);
-            samples.push((dx, dy, pixel));
-            flux += intensity;
-            sx += dx * intensity;
-            sy += dy * intensity;
-            sxx += dx * dx * intensity;
-            syy += dy * dy * intensity;
+            samples.push(((j + 1) as f64, (i + 1) as f64, value));
+            let mut neighbor = [0.0; 8];
+            let mut count = 0;
+            for row in i.saturating_sub(1)..=(i + 1).min(n - 1) {
+                for col in j.saturating_sub(1)..=(j + 1).min(n - 1) {
+                    if (row, col) != (i, j) {
+                        neighbor[count] = at(row, col);
+                        count += 1;
+                    }
+                }
+            }
+            neighbor[..count].sort_unstable_by(f64::total_cmp);
+            let median = 0.5 * (neighbor[(count - 1) / 2] + neighbor[count / 2]);
+            if median > maximum {
+                (mi, mj, maximum) = (i, j, median);
+            }
         }
     }
-    if !flux.is_finite() || flux <= 0.0 {
+    let half = (at(mi, mj) - background) / 2.0;
+    let span = |mut a: usize, sample: &dyn Fn(usize) -> f64| {
+        let mut b = a;
+        while a > 0 && sample(a) - background > half {
+            a -= 1;
+        }
+        while b + 1 < n && sample(b) - background > half {
+            b += 1;
+        }
+        let width = (b - a) as f64;
+        (
+            (a + b + 2) as f64 / 2.0,
+            (width * width / 4.0 / std::f64::consts::LN_2).trunc(),
+        )
+    };
+    let (cx, sx) = span(mj, &|j| at(mi, j));
+    let (cy, sy) = span(mi, &|i| at(i, mj));
+    if sx == 0.0 || sy == 0.0 {
         return None;
     }
-    let dx = sx / flux;
-    let dy = sy / flux;
-    let init = [
-        background,
-        amplitude,
-        dx,
-        dy,
-        (2.0 * (sxx / flux - dx * dx)).max(0.5),
-        (2.0 * (syy / flux - dy * dy)).max(0.5),
-    ];
-    let [_, amplitude, dx, dy, sx, sy] = gaussian_fit(&samples, init, radius as f64)?;
-    let fwhm_x = 2.0 * (std::f64::consts::LN_2 * sx.max(sy)).sqrt();
-    let fwhm_y = 2.0 * (std::f64::consts::LN_2 * sx.min(sy)).sqrt();
-    if fwhm_y < 0.6 || fwhm_y / fwhm_x < 0.5 || fwhm_x > 2.0 * radius as f64 {
+    let [bg, _, cx, cy, sx, sy] = gaussian_fit(&samples, [background, maximum, cx, cy, sx, sy])?;
+    let fwhm_x = (sx.max(sy) / 2.0).sqrt() * 2.0 * (std::f64::consts::LN_2 * 2.0).sqrt();
+    let fwhm_y = (sx.min(sy) / 2.0).sqrt() * 2.0 * (std::f64::consts::LN_2 * 2.0).sqrt();
+    let flux = samples.iter().fold(1.0, |sum, v| sum + (v.2 - bg));
+    if !(cx > 0.0
+        && cy > 0.0
+        && sx > 0.0
+        && sy > 0.0
+        && flux > 0.0
+        && fwhm_y / fwhm_x >= 0.5
+        && fwhm_x <= n as f64)
+    {
         return None;
     }
-    // The pinned peaker puts X in matrix rows and Y in columns. Its
-    // PSF reads the transpose relative to the detected peak, in top-down
-    // coordinates. Swap only the fitted residuals, not the peak coordinates.
     Some(Star {
-        x: x as f64 - dy,
-        y: y as f64 - dx,
-        flux: std::f64::consts::PI * amplitude * (sx * sy).sqrt(),
+        x: (x - radius) as f64 + cx - 1.0,
+        y: (y + radius) as f64 - cy + 1.0,
+        flux,
         fwhm_x,
         fwhm_y,
     })
 }
 
-fn gaussian_fit(samples: &[(f64, f64, f64)], mut p: [f64; 6], radius: f64) -> Option<[f64; 6]> {
-    if samples.len() <= p.len() {
-        return None;
-    }
-    let cost = |[bg, amp, cx, cy, sx, sy]: [f64; 6]| -> f64 {
-        samples
-            .iter()
-            .map(|&(x, y, v)| {
-                let g = (-((x - cx).powi(2) / sx + (y - cy).powi(2) / sy)).exp();
-                (bg + amp * g - v).powi(2)
-            })
-            .sum()
-    };
-    let mut current = cost(p);
-    let mut damping = 0.001;
-    for _ in 0..24 {
-        let [bg, amp, cx, cy, sx, sy] = p;
-        let mut a = [[0.0; 7]; 6];
-        for &(x, y, value) in samples {
-            let (x, y) = (x - cx, y - cy);
-            let g = (-(x * x / sx + y * y / sy)).exp();
-            let w = amp * g;
-            let j = [
+// Scaled Levenberg–Marquardt iterations following the MINPACK trust-region
+// rules used by GSL lmsder. The six-parameter subproblem is solved here in
+// scaled normal coordinates; this is not a call to GSL or Siril.
+fn gaussian_fit(samples: &[(f64, f64, f64)], mut p: [f64; 6]) -> Option<[f64; 6]> {
+    let model = |[bg, amp, cx, cy, sx, sy]: [f64; 6], x: f64, y: f64, value: f64| {
+        let (x, y) = (x - cx, y - cy);
+        let (xx, yy) = (x * x, y * y);
+        let g = (-(xx / sx + yy / sy)).exp();
+        let w = amp * g;
+        (
+            bg + w - value,
+            [
                 1.0,
                 g,
-                2.0 * w * x / sx,
-                2.0 * w * y / sy,
-                w * (x / sx).powi(2),
-                w * (y / sy).powi(2),
-            ];
-            let residual = value - (bg + w);
-            for (r, row) in a.iter_mut().enumerate() {
-                for (c, &jc) in j.iter().enumerate() {
-                    row[c] += j[r] * jc;
+                w * 2.0 * x / sx,
+                w * 2.0 * y / sy,
+                w * xx / (sx * sx),
+                w * yy / (sy * sy),
+            ],
+        )
+    };
+    let norm = |v: [f64; 6]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let dot = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).map(|(&x, y)| x * y).sum::<f64>();
+    let mut scale = [0.0_f64; 6];
+    let (mut delta, mut par) = (0.0, 0.0_f64);
+    for iteration in 0..10 {
+        let mut jtj = [[0.0; 6]; 6];
+        let mut gradient = [0.0; 6];
+        let mut cost = 0.0;
+        for &(x, y, value) in samples {
+            let (residual, j) = model(p, x, y, value);
+            cost += residual * residual;
+            for r in 0..6 {
+                gradient[r] -= residual * j[r];
+                for c in 0..=r {
+                    jtj[r][c] += j[r] * j[c];
                 }
-                row[6] += j[r] * residual;
             }
         }
-        for (i, row) in a.iter_mut().enumerate() {
-            row[i] += damping * row[i].max(1e-12);
+        if cost <= 0.0 || !cost.is_finite() {
+            break;
         }
-        let delta = solve_normal(a)?;
-        let next = std::array::from_fn(|i| p[i] + delta[i]);
-        if next[1] > 0.0
-            && next[2].abs() < radius
-            && next[3].abs() < radius
-            && next[4] > 0.02
-            && next[5] > 0.02
-        {
-            let trial = cost(next);
-            if trial < current {
-                let converged = current - trial < 1e-9 * current.max(1.0);
+        for i in 0..6 {
+            let column = jtj[i][i].sqrt();
+            scale[i] = scale[i].max(if column > 0.0 { column } else { 1.0 });
+        }
+        let normal: [[f64; 6]; 6] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (jtj[i.max(j)][i.min(j)] / scale[i]) / scale[j])
+        });
+        let rhs = std::array::from_fn(|i| gradient[i] / scale[i]);
+        let solve = |damping: f64, rhs: [f64; 6]| {
+            solve_normal(std::array::from_fn(|i| {
+                std::array::from_fn(|j| {
+                    if j == 6 {
+                        rhs[i]
+                    } else {
+                        normal[i][j] + if i == j { damping } else { 0.0 }
+                    }
+                })
+            }))
+        };
+        let xnorm = norm(std::array::from_fn(|i| p[i] * scale[i]));
+        if iteration == 0 {
+            delta = if xnorm > 0.0 { 100.0 * xnorm } else { 100.0 };
+        }
+        let gnorm = norm(rhs);
+        let mut accepted = false;
+        for _ in 0..10 {
+            let newton = solve(0.0, rhs);
+            let gn = newton.map_or(f64::INFINITY, norm);
+            let mut step = if gn <= 1.1 * delta {
+                par = 0.0;
+                newton?
+            } else {
+                let lower = newton
+                    .and_then(|v| {
+                        let direction = v.map(|a| a / gn);
+                        let slope = dot(direction, solve(0.0, direction)?);
+                        (slope > 0.0).then_some((gn - delta) / (delta * slope))
+                    })
+                    .unwrap_or(0.0);
+                let mut lower = lower.max(0.0);
+                let mut upper = (gnorm / delta).max(f64::MIN_POSITIVE);
+                par = par.max(lower).min(upper);
+                if par == 0.0 {
+                    par = gnorm / gn;
+                }
+                let mut step = [0.; 6];
+                let mut previous = gn - delta;
+                for _ in 0..10 {
+                    if par == 0.0 {
+                        par = (0.001 * upper).max(f64::MIN_POSITIVE);
+                    }
+                    step = solve(par, rhs)?;
+                    let length = norm(step);
+                    let err = length - delta;
+                    if err.abs() <= 0.1 * delta
+                        || (lower == 0.0 && err <= previous && previous < 0.0)
+                    {
+                        break;
+                    }
+                    if err > 0.0 {
+                        lower = lower.max(par);
+                    } else {
+                        upper = upper.min(par);
+                    }
+                    let direction = step.map(|v| v / length);
+                    let slope = dot(direction, solve(par, direction)?);
+                    if slope <= 0.0 {
+                        break;
+                    }
+                    previous = err;
+                    let proposed = (par + err / (delta * slope)).max(lower);
+                    if proposed == par {
+                        break;
+                    }
+                    par = proposed;
+                }
+                step
+            };
+            let length = norm(step);
+            if iteration == 0 {
+                delta = delta.min(length);
+            }
+            let jstep = std::array::from_fn(|i| dot(normal[i], step));
+            let t1 = dot(step, jstep).max(0.0) / cost;
+            let t2 = par * length * length / cost;
+            let predicted = t1 + 2.0 * t2;
+            for i in 0..6 {
+                step[i] /= scale[i];
+            }
+            let next = std::array::from_fn(|i| p[i] + step[i]);
+            let trial: f64 = samples
+                .iter()
+                .map(|&(x, y, v)| model(next, x, y, v).0.powi(2))
+                .sum();
+            let oversized_trial = !trial.is_finite() || trial >= 100.0 * cost;
+            let actual = if oversized_trial {
+                -1.0
+            } else {
+                1.0 - trial / cost
+            };
+            let ratio = if predicted > 0.0 {
+                actual / predicted
+            } else {
+                0.0
+            };
+            if ratio > 0.25 {
+                if par == 0.0 || ratio >= 0.75 {
+                    delta = 2.0 * length;
+                    par *= 0.5;
+                }
+            } else {
+                let d = -(t1 + t2);
+                // MINPACK forces a 1/10 contraction when the trial
+                // residual norm grows by a factor of ten or more.
+                let factor = if oversized_trial {
+                    0.1
+                } else if actual >= 0.0 {
+                    0.5
+                } else {
+                    (0.5 * d / (d + 0.5 * actual)).max(0.1)
+                };
+                delta = factor * delta.min(10.0 * length);
+                par /= factor;
+            }
+            if ratio >= 0.0001 {
                 p = next;
-                current = trial;
-                damping *= 0.3;
-                if converged {
-                    break;
+                if step
+                    .iter()
+                    .zip(p)
+                    .all(|(&d, v)| d.abs() < 1e-4 * (1.0 + v.abs()))
+                {
+                    return Some(p);
                 }
-                continue;
+                accepted = true;
+                break;
+            }
+            if delta <= f64::EPSILON * xnorm || !delta.is_finite() {
+                return Some(p);
             }
         }
-        damping *= 10.0;
-        if damping > 1e10 {
+        if !accepted {
             break;
         }
     }
-    current.is_finite().then_some(p)
+    p.iter().all(|x| x.is_finite()).then_some(p)
 }
 
 fn solve_normal(mut a: [[f64; 7]; 6]) -> Option<[f64; 6]> {
@@ -441,6 +611,11 @@ pub(crate) fn global_transform(
     if model == Transform::Shift {
         return translation(reference, current, minimum).map(|(x, y, n)| (Matrix::shift(x, y), n));
     }
+    // Register both catalogs with the same brightness cutoff count, as
+    // global.c passes min(target_count, reference_count) to the matcher.
+    let n = reference.len().min(current.len());
+    let reference = &reference[..n];
+    let current = &current[..n];
     let r_tri = triangles(reference);
     let c_tri = triangles(current);
     let bucket_shape = |(x, y): Point| ((x / 0.025).floor() as i64, (y / 0.025).floor() as i64);
@@ -558,10 +733,15 @@ pub(crate) fn global_transform(
         return best;
     }
     let (seed, _) = best?;
-    // The loose triangle matches go to the pinned homography estimator. A
-    // tight nearest-neighbor cutoff here would drop valid undersampled PSFs
-    // before RANSAC sees them.
-    let mut matching = pairs(seed, reference, current, &grid, 5.0);
+    // match.c refines a linear registration before making the final match
+    // list. Do not use a projective seed for that last neighborhood lookup.
+    let initial = nearest_candidates(seed, reference, current, &grid, 5.0);
+    let points = initial
+        .iter()
+        .map(|&(a, b, _)| to_points(a, b))
+        .collect::<Vec<_>>();
+    let linear = refine_linear_seed(&points).unwrap_or(seed);
+    let mut matching = nearest_candidates(linear, reference, current, &grid, 5.0);
     matching.sort_unstable_by_key(|&(r, _, _)| r);
     let matched: Vec<_> = matching.iter().map(|&(r, c, _)| to_points(r, c)).collect();
     let (homography, count) = geometry::robust_homography(&matched, f64::from(height - 1))?;
@@ -572,7 +752,55 @@ fn bucket(x: f64, y: f64) -> (i64, i64) {
     ((x / 5.0).floor() as i64, (y / 5.0).floor() as i64)
 }
 
-fn pairs(
+// atRecalcTrans fits a linear model, rejecting pairs more than ten
+// times the 35th-percentile distance (squared distances in iter_trans).
+fn refine_linear_seed(points: &[(Point, Point)]) -> Option<Matrix> {
+    let mut active = points.to_vec();
+    for _ in 0..5 {
+        let model = geometry::fit_full_affine(&active)?;
+        let mut errors: Vec<f64> = active
+            .iter()
+            .map(|&(a, b)| {
+                model.apply(a).map_or(f64::INFINITY, |(x, y)| {
+                    (x - b.0).powi(2) + (y - b.1).powi(2)
+                })
+            })
+            .collect();
+        let index = (errors.len() as f64 * 0.35) as usize;
+        let sigma = *errors.select_nth_unstable_by(index, f64::total_cmp).1;
+        let prior = active.len();
+        active.retain(|&(a, b)| {
+            model.apply(a).is_some_and(|(x, y)| {
+                (x - b.0).powi(2) + (y - b.1).powi(2) <= (10.0 * sigma).min(2500.0)
+            })
+        });
+        if active.len() < 3 || active.len() == prior {
+            return Some(model);
+        }
+    }
+    geometry::fit_full_affine(&active)
+}
+
+// match_arrays_slow first keeps the nearest reference for each target,
+// then resolves multiple targets for the same reference. A losing target
+// does not get assigned its second choice.
+fn nearest_candidates(
+    matrix: Matrix,
+    reference: &[Star],
+    current: &[Star],
+    grid: &Grid,
+    radius: f64,
+) -> Vec<(usize, usize, f64)> {
+    let mut edges = candidate_edges(matrix, reference, current, grid, radius);
+    edges.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+    let mut seen_c = vec![false; current.len()];
+    edges.retain(|&(_, c, _)| !std::mem::replace(&mut seen_c[c], true));
+    let mut seen_r = vec![false; reference.len()];
+    edges.retain(|&(r, _, _)| !std::mem::replace(&mut seen_r[r], true));
+    edges
+}
+
+fn candidate_edges(
     matrix: Matrix,
     reference: &[Star],
     current: &[Star],
@@ -591,7 +819,7 @@ fn pairs(
                 if let Some(stars) = grid.get(&(xx, yy)) {
                     for &i in stars {
                         let d = (reference[i].x - x).powi(2) + (reference[i].y - y).powi(2);
-                        if d <= radius * radius {
+                        if d < radius * radius {
                             edges.push((i, j, d));
                         }
                     }
@@ -599,6 +827,17 @@ fn pairs(
             }
         }
     }
+    edges
+}
+
+fn pairs(
+    matrix: Matrix,
+    reference: &[Star],
+    current: &[Star],
+    grid: &Grid,
+    radius: f64,
+) -> Vec<(usize, usize, f64)> {
+    let mut edges = candidate_edges(matrix, reference, current, grid, radius);
     edges.sort_by(|a, b| a.2.total_cmp(&b.2));
     let mut seen_a = vec![false; reference.len()];
     let mut seen_b = vec![false; current.len()];

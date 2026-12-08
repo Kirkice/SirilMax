@@ -256,7 +256,7 @@ pub(crate) fn histogram_median(data: &[f32], histogram: &mut Vec<u32>) -> f32 {
     max
 }
 
-fn noise(source: &[f64], width: usize, convert: impl Fn(f64) -> f32) -> f64 {
+pub(crate) fn noise(source: &[f64], width: usize, convert: impl Fn(f64) -> f32) -> f64 {
     if width < 3 {
         return 0.0;
     }

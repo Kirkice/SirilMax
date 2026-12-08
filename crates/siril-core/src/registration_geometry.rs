@@ -160,6 +160,44 @@ pub(crate) fn fit(pairs: &[(Point, Point)], model: Transform) -> Option<Matrix> 
     Some(m)
 }
 
+// Richmond's initial matcher fits an unconstrained linear transform.
+// This is distinct from the user-visible partial-affine transform.
+pub(crate) fn fit_full_affine(points: &[(Point, Point)]) -> Option<Matrix> {
+    if points.len() < 3 {
+        return None;
+    }
+    let n = points.len() as f64;
+    let [x0, y0, u0, v0] = points
+        .iter()
+        .fold([0.0; 4], |[x, y, u, v], &((a, b), (c, d))| {
+            [x + a, y + b, u + c, v + d]
+        })
+        .map(|v| v / n);
+    let [xx, xy, yy, xu, yu, xv, yv] = points.iter().fold([0.0; 7], |s, &((x, y), (u, v))| {
+        let (x, y, u, v) = (x - x0, y - y0, u - u0, v - v0);
+        [
+            s[0] + x * x,
+            s[1] + x * y,
+            s[2] + y * y,
+            s[3] + x * u,
+            s[4] + y * u,
+            s[5] + x * v,
+            s[6] + y * v,
+        ]
+    });
+    let det = xx * yy - xy * xy;
+    if det <= f64::EPSILON || !det.is_finite() {
+        return None;
+    }
+    let (a, b) = ((yy * xu - xy * yu) / det, (xx * yu - xy * xu) / det);
+    let (d, e) = ((yy * xv - xy * yv) / det, (xx * yv - xy * xv) / det);
+    Some(Matrix([
+        [a, b, u0 - a * x0 - b * y0],
+        [d, e, v0 - d * x0 - e * y0],
+        [0., 0., 1.],
+    ]))
+}
+
 /// Legacy OpenCV 4.5.1 homography consensus (ptsetreg.cpp/fundam.cpp).
 /// Fit points in top-down coordinates as in Siril's cvCalculH.
 pub(crate) fn robust_homography(
