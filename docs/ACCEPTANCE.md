@@ -22,6 +22,22 @@ python tools/parity_checklist.py $ReferenceSource --report target/parity-workflo
 - `compare/...` 条目附原版实测证据。当前 **239 项对照通过、3 项批准差异、无未通过用例**（安装相机编解码 DLL，提供三个相机夹具）。PGM／PPM 的 8 位夹具按用户批准的例外验收：原版二进制哈希须匹配 [acceptance.json](acceptance.json)，独立解码源图后须与候选 FITS 零差异，并核对布局和 `ROWORDER`。原始不一致与重复性结果均保留。5 个 OSC 最终产物已在合成夹具上逐像素一致；实拍 M20 三帧默认 OSC 脚本已对齐，其余实拍脚本待复验。父级入口不因样例通过而自动整体验收。
 - 用 `--group`（可重复）仅复跑所选套件中的指定组；例如 `--suite formats --group format-pgm --group format-ppm` 会同时记录 PNM 原版本身的重复性。`--suite formats` 单独跑所有格式；`--suite shipped --upstream $ReferenceSource` 从固定 Git 提交原样读取脚本。报告对每个产物分别记录 `fits` 和 `runtime`；两者均通过才验收该产物。Ha/OIII 须写出两个匹配的 FITS，并以退出码 1 在第 79 行报告 `OIII_result` 不存在；提前失败或跳过像素比较都不算通过。`shipped_stages` 另列 OSC 中间 FITS 的诊断对照，不计入最终产物通过数。完整对照见 [复刻进度](PARITY.md)。
 
+### 单张图降噪（CLI 与桌面，部分实现）
+
+`tools/parity_stack.py --suite denoise` 使用固定原版运行相同脚本；每次处理都重新打开输入图。中值滤波（3 至 15 的奇数核、边缘与调制）有 27 个输出对照；去绿 SCNR 有 8 个 RGB 输出对照；另有 3 个参数／无图错误对照。这些夹具均通过。尚未验证所有图宽下的浮点 SIMD 边缘行为；Rust 只访问图内样本。
+
+`fixbanding` 实现确定性的水平方向、启用高光保护。6 项条带对照中 5 项直接逐样本通过；16 位 RGB 的 `fixbanding 0.65 1.5` 因固定版 `process_fixbanding` 用 `malloc` 分配 `struct banding_data` 时未初始化 `applyRotation` 而踩中非零堆残留（触发垂直旋转），已按用户批准登记为确定性批准差异（`fixbanding-uninitialized-rotation`）：同时校验 Rust 输出与显式水平校正 0 像素差、固定版输出与显式垂直校正 0 像素差。
+
+桌面两种布局的 `Denoise` 面板已接入中值、SCNR 和高光保护条带校正（显式水平／垂直选项）。`Apply` 在内存中生成单张图或叠加结果，`Undo last filter` 可恢复上一步，`Save As` 才写盘。不支持直接就地修改序列帧。两种布局各通过 5 项独立桌面启动／打开冒烟测试，这 5 项未模拟点击滤镜或验收原版对话框。本轮补齐中值 1–10 次迭代（交替写回，偶数次保留原缓冲未写边缘）及条带高光保护开关（桌面默认关，脚本仍开）。用固定源码诊断副本显式传入桌面参数，三种 RGB 位深各比较 7 份输出，21/21 在原容差内；整数全部逐样本相等，最大浮点差为 5.97e-8。此项验证参数到 FITS 的处理，不是原版 GUI 点击验收，也不豁免 CLI 失败。完整撤销／重做历史仍未对齐。
+
+PSF 修复与条带方向校验接入后重新运行全量 CLI 及发布清单：286 项中 **282 通过、4 项批准差异、0 项失败**。工作区 78 项测试全部通过。报告见 `target/recheck-qr/all-final.json` 与 `gate-approved.json`。两种布局各 5 项开图／启动冒烟及 GPUI 交互测试均通过。
+
+三帧 Colmic M20 的 **4/4 份 OSC 脚本**已复验通过。Ha 帧中的窄星使六参数 PSF 求解的正规方程失去有效秩，仅恢复检星数仍不能恢复星心。改为对雅可比直接做列主元 QR，在三角因子上解阻尼步，并对齐 PSF 数值运算的舍入顺序。同一块 20×20 数据、同一初值，十次迭代后的中心已复现原版；未对图像或坐标做特判。重新从原始裁切跑四份原样脚本，60 个中间 FITS 全部零差；5 个最终 FITS 中 4 个零差，Drizzle 的最大绝对差为 9.32e-10（限值 1e-7）。已比较的元数据与退出码均一致；HaOIII 双方均先写出两份产物，再在脚本末尾报错退出 1。报告位于 `target/recheck-qr/OSC_*-final.json`。这不涵盖实拍单色脚本。
+
+条带方向的独立复验：同一固定版二进制、同一 16 位 RGB 输入和参数，在 `fmedian` 之后运行 `fixbanding 0.65 1.5` 与显式水平的参考输出逐样本一致；在原降噪套件的脚本中运行它则与显式垂直逐样本一致。横纵之间有 1,442 个样本不同，最大差 16,723。原版命令未初始化 `applyRotation`，不是滤镜在已指定方向下计算错误。Rust 不模拟未初始化内存；按用户批准以双重精确像素校验（`fixbanding-uninitialized-rotation`）登记为批准差异。
+
+两种布局新增 GPUI 点击回归：在渲染后的控件中心点击开图、Denoise、Median、Apply、另存、Undo、再次另存。对话框由测试平台响应，保存的 FITS 在磁盘上逐通道与原版 `fmedian 3 1` 的输出、撤销前的输入分别比对；输入文件未被改写。两项均通过。这不是原生 Windows 双程序对照，也不涵盖 SCNR、条带或多步撤销。
+
 ### CLI 启动选项
 
 `--suite cli` 的 13 项已纳入全量回归，12 项对照通过、1 项例外通过：

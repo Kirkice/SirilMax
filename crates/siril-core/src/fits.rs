@@ -3,6 +3,8 @@
 //! Reader and writer for uncompressed primary FITS images. Samples remain in FITS order
 //! (bottom row first), with planes stored consecutively.
 
+mod denoise;
+
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -14,7 +16,7 @@ const BLOCK: usize = 2880;
 const MAX_HEADER_BLOCKS: usize = 256;
 pub(crate) const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FitsImage {
     width: u32,
     height: u32,
@@ -148,7 +150,11 @@ impl FitsImage {
 
     /// Write the decoded primary HDU with the input BITPIX and scaling.
     /// Removes stale checksums and rejects files with extension data.
-    pub fn write(&self, mut writer: impl Write) -> io::Result<()> {
+    pub fn write(&self, writer: impl Write) -> io::Result<()> {
+        self.write_pixels(writer, false)
+    }
+
+    fn write_pixels(&self, mut writer: impl Write, scale_byte: bool) -> io::Result<()> {
         if self.has_extensions {
             return Err(unsupported(
                 "saving FITS with extension HDUs is not yet supported",
@@ -168,6 +174,11 @@ impl FitsImage {
         let len = self.bitpix.unsigned_abs() as usize / 8;
         let mut used = 0;
         for &sample in &self.samples {
+            let sample = if scale_byte {
+                ((sample / 65535.) * 255.).trunc()
+            } else {
+                sample
+            };
             let mut raw = if self.scale == 1.0 && self.zero == 0.0 {
                 sample
             } else {
@@ -215,6 +226,16 @@ impl FitsImage {
 
     pub fn save(&self, path: impl AsRef<Path>, overwrite: bool) -> io::Result<()> {
         crate::output::write_atomic(path.as_ref(), overwrite, |writer| self.write(writer))
+    }
+
+    /// In Siril, a BYTE image is processed in a WORD buffer. If processing
+    /// exceeds 255, FITS export rescales the entire buffer (conv_to_BYTE).
+    /// Do not quantize the live image or change the lossless writer.
+    pub fn save_processed_image(&self, path: impl AsRef<Path>, overwrite: bool) -> io::Result<()> {
+        let scale_byte = self.bitpix == 8 && self.min_max.1 > 255. && self.unscaled_integer();
+        crate::output::write_atomic(path.as_ref(), overwrite, |writer| {
+            self.write_pixels(writer, scale_byte)
+        })
     }
 
     pub(crate) fn from_unsigned(

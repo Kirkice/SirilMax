@@ -190,7 +190,7 @@ impl Session {
                     .image
                     .as_ref()
                     .ok_or_else(|| invalid("no image is loaded"))?;
-                image.save(output_fits(self.directory.join(path))?, true)?;
+                image.save_processed_image(output_fits(self.directory.join(path))?, true)?;
             }
             ("close", []) => {
                 self.image = None;
@@ -223,6 +223,27 @@ impl Session {
                         .map_err(|_| invalid("invalid crop coordinates or size"))
                 };
                 image.crop_top_left(parse(x)?, parse(y)?, parse(w)?, parse(h)?)?;
+            }
+            ("fmedian", [kernel, amount, ..]) => {
+                let image = self.geometry_image()?;
+                image.median_filter(kernel.parse().unwrap_or(0), amount.parse().unwrap_or(0.0))?;
+            }
+            ("fixbanding", [amount, sigma, ..]) => {
+                let force_16bit = self.force_16bit;
+                let image = self.geometry_image()?;
+                if image.unscaled_float() && force_16bit {
+                    return Err(invalid(
+                        "Image operations can only be kept 16 bits if first input images are 16 bits. Aborting.",
+                    ));
+                }
+                image.reduce_banding(
+                    amount.parse().map_err(|_| invalid("invalid amount"))?,
+                    sigma.parse().map_err(|_| invalid("invalid sigma"))?,
+                )?;
+            }
+            ("rmgreen", [mode, ..]) => {
+                self.geometry_image()?
+                    .remove_green(mode.parse().unwrap_or(0), 0., true)?;
             }
             ("offset", [level]) => {
                 let value = level
@@ -298,7 +319,8 @@ impl Session {
             }
             (
                 "cd" | "load" | "save" | "close" | "requires" | "stack" | "preprocess" | "register"
-                | "exit" | "set16bits" | "set32bits" | "convert",
+                | "exit" | "set16bits" | "set32bits" | "convert" | "rmgreen" | "fmedian"
+                | "fixbanding",
                 _,
             ) => {
                 return Err(invalid(format!("invalid arguments for {command}")));

@@ -2,7 +2,7 @@
   "partly_implemented": [
     "flag/directory", "flag/script", "flag/version", "flag/format", "flag/initfile",
     "command/cd", "command/close", "command/convert", "command/crop", "command/exit", "command/load",
-    "command/fill", "command/mirrorx", "command/mirrory", "command/nozero", "command/offset",
+    "command/fill", "command/fixbanding", "command/fmedian", "command/rmgreen", "command/mirrorx", "command/mirrory", "command/nozero", "command/offset",
     "command/preprocess", "command/register",
     "command/requires", "command/rotatepi", "command/save", "command/seqextract_ha",
     "command/seqextract_haoiii", "command/set16bits",
@@ -26,6 +26,12 @@
       "check": "pnm-source",
       "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
       "reason": "The pinned P6 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels."
+    },
+    "compare/denoise-uint16-rgb/bands": {
+      "approved_by": "user",
+      "check": "fixbanding-uninitialized-rotation",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "The pinned CLI process_fixbanding allocates struct banding_data with malloc without initializing applyRotation, causing non-zero heap residue to trigger vertical banding rotation. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels."
     }
   },
   "requirements": [
@@ -97,6 +103,27 @@
       "source": "src/algos/; src/filters/; src/core/command_list.h",
       "behavior": "Catalog post-processing entry points including stretch, background extraction, colour, deconvolution, photometry and pixel filters.",
       "criterion": "Each in-scope operation is checked with reference default, representative non-default, and invalid input cases.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/postprocessing-fmedian",
+      "source": "src/core/command_list.h; src/filters/median.c; src/gui/siril3.glade",
+      "behavior": "Reproduce fmedian and the Median Filter dialog, including kernel size, modulation and border behavior.",
+      "criterion": "Compare integer and float FITS, edge and impulse samples, parameter errors and GUI defaults/application against the pinned build.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/postprocessing-rmgreen",
+      "source": "src/core/command_list.h; src/core/command.c; src/gui/siril3.glade",
+      "behavior": "Reproduce rmgreen and the Remove Green Noise dialog for RGB images, including protection settings and mono input handling.",
+      "criterion": "Compare all channels, metadata, modes, mono and invalid-argument behavior, and GUI defaults/application against the pinned build.",
+      "status": "partial"
+    },
+    {
+      "id": "scope/postprocessing-fixbanding",
+      "source": "src/core/command_list.h; src/core/command.c; src/gui/siril3.glade",
+      "behavior": "Reproduce fixbanding and the Banding Reduction dialog, including amount, sigma and GUI options.",
+      "criterion": "Compare striped and flat mono/RGB FITS, non-default settings, invalid arguments and GUI defaults/application against the pinned build.",
       "status": "partial"
     },
     {

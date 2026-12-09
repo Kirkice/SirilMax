@@ -144,6 +144,7 @@ pub(super) fn button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .flex_none()
         .max_w_full()
         .px_2()
@@ -182,6 +183,7 @@ fn action(
     };
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .flex_none()
         .h(px(32.))
         .flex()
@@ -224,6 +226,11 @@ fn nav_details(panel: Panel) -> (Glyph, &'static str, &'static str) {
             "Registration",
             "Align frames by stars or a selected region.",
         ),
+        Panel::Denoise => (
+            Glyph::Calibrate,
+            "Denoise",
+            "Filter the current image; Save As to write the result.",
+        ),
         Panel::Plot => (
             Glyph::Plot,
             "Plot",
@@ -250,12 +257,13 @@ pub(super) struct Docks {
 }
 
 impl Docks {
-    const TOOLS: [Panel; 6] = [
+    const TOOLS: [Panel; 7] = [
         Panel::Conversion,
         Panel::Sequence,
         Panel::Preprocessing,
         Panel::Registration,
         Panel::Stacking,
+        Panel::Denoise,
         Panel::Plot,
     ];
 
@@ -285,6 +293,7 @@ fn tool_label(panel: Panel) -> &'static str {
         Panel::Preprocessing => "Calibrate",
         Panel::Registration => "Align",
         Panel::Stacking => "Stack",
+        Panel::Denoise => "Denoise",
         Panel::Plot => "Plot",
         Panel::Console => "Console",
     }
@@ -447,6 +456,7 @@ impl Workspace {
                 let active = self.docks.tool() == Some(panel);
                 div()
                     .id(title)
+                    .debug_selector(|| title.into())
                     .aria_label(title)
                     .flex_none()
                     .flex()

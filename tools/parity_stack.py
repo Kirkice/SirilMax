@@ -109,6 +109,15 @@ GEOMETRY_ERRORS = {
 }
 
 
+DENOISE_ERRORS = {
+    "median-size": ("load source.fit\nfmedian 4 1", "kernel MUST be odd"),
+    "median-modulation": ("load source.fit\nfmedian 3 1.1", "Modulation value MUST be between"),
+    "green-no-image": ("rmgreen 0", "cannot be applied on a sequence"),
+}
+
+COMMAND_ERRORS = GEOMETRY_ERRORS | DENOISE_ERRORS
+
+
 def calibration_fixture(path, floating):
     fixture(path, floating)
     width, height = 48, 32
@@ -158,6 +167,38 @@ PIXEL_COMMANDS = {
 }
 
 
+DENOISE_COMMANDS = {
+    **{f"median{k}": f"fmedian {k} 0.65" for k in range(3, 16, 2)},
+    "median_only": "fmedian 3 1", "median_zero": "fmedian 5 0",
+    "bands": "fixbanding 0.65 1.5", "bands_full": "fixbanding 1 3",
+    **{f"green{i}": f"rmgreen {i}" for i in range(4)},
+}
+
+
+def denoise_fixture(path, bitpix, rgb):
+    w, h = 26, 19
+    cards = [("SIMPLE", "T"), ("BITPIX", str(bitpix)), ("NAXIS", "3" if rgb else "2"),
+             ("NAXIS1", str(w)), ("NAXIS2", str(h))]
+    if rgb:
+        cards.append(("NAXIS3", "3"))
+    cards.extend([("OBJECT", "'Striped field'"), ("EXPTIME", "6"), ("PROGRAM", "'Siril'")])
+    v = [(31*x + 13*y + 23*x*y + 93*c + (87 if y % 4 == 0 else 0)) % 251
+         for c in range(3 if rgb else 1) for y in range(h) for x in range(w)]
+    if bitpix == 8:
+        data = bytes(v)
+    elif bitpix == 16:
+        cards.extend([("BSCALE", "1"), ("BZERO", "32768")])
+        data = struct.pack(f">{len(v)}h", *(p * 251 - 32768 for p in v))
+    else:
+        data = struct.pack(f">{len(v)}f", *(p / 255 for p in v))
+    write_fit(path / "source.fit", cards, data)
+    lines = ["requires 0.99.11"]
+    for name, cmd in DENOISE_COMMANDS.items():
+        if rgb or not cmd.startswith("rmgreen"):
+            lines.extend(["load source.fit", cmd, f"save {name}.fit"])
+    (path / "stack.ssf").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def pixel_fixture(path, bitpix, rgb):
     geometry_image(path, bitpix, rgb)
     source = path / "source.fit"
@@ -175,7 +216,7 @@ def pixel_fixture(path, bitpix, rgb):
 
 def error_fixture(path, name):
     geometry_image(path, 16, False)
-    script, _ = GEOMETRY_ERRORS[name]
+    script, _ = COMMAND_ERRORS[name]
     (path / "stack.ssf").write_text(f"requires 0.99.11\n{script}\nsave unexpected.fit\n", encoding="utf-8")
     return [name]
 
@@ -414,6 +455,12 @@ def suites_for(suite):
             yield "geometry-" + label, geometry_fixture, (bitpix, rgb), GEOMETRY_COMMANDS
         for name in GEOMETRY_ERRORS:
             yield f"error-{name}", error_fixture, (name,), [name]
+    if suite in ("denoise", "all"):
+        for name in DENOISE_ERRORS:
+            yield f"error-{name}", error_fixture, (name,), [name]
+        for label, bitpix, rgb in (("uint8", 8, False), ("uint16-rgb", 16, True), ("float32-rgb", -32, True)):
+            names = [k for k, cmd in DENOISE_COMMANDS.items() if rgb or not cmd.startswith("rmgreen")]
+            yield "denoise-" + label, denoise_fixture, (bitpix, rgb), names
     if suite in ("pixel", "all"):
         for label, bitpix, rgb in (("uint8", 8, False), ("uint16-rgb", 16, True), ("float32", -32, False)):
             yield "pixel-" + label, pixel_fixture, (bitpix, rgb), PIXEL_COMMANDS
@@ -608,6 +655,78 @@ def netpbm_source_check(source, candidate):
             "layout_match": layout_ok, "different_pixels": different, "roworder": row_order}
 
 
+def fixbanding_rotation_check(source, cmd, reference, candidate):
+    # Independent evaluation of BandingEngine (src/filters/banding.c) for both
+    # applyRotation = FALSE (horizontal) and applyRotation = TRUE (vertical).
+    _, amount_s, sigma_s = cmd.split()
+    amount, sigma = float(amount_s), float(sigma_s)
+    (shape, bitpix), src_hdr, src_pixels = source
+    w, h = shape[0], shape[1]
+    channels = shape[2] if len(shape) > 2 else 1
+    is_float = bitpix < 0
+    if is_float:
+        raise ValueError("fixbanding_rotation_check supports integer FITS only")
+
+    def c_round(x):
+        return int(math.floor(x + 0.5)) if x >= 0.0 else int(math.ceil(x - 0.5))
+
+    def round_word(x):
+        return min(65535, max(0, c_round(x)))
+
+    def sorted_median(vals):
+        n = len(vals)
+        return 0.0 if n == 0 else (vals[(n - 1) // 2] + vals[n // 2]) * 0.5
+
+    def evaluate(vertical):
+        lines, line_len = (w, h) if vertical else (h, w)
+        plane_size = w * h
+        raw_corrections = []
+        global_min = math.inf
+        for c in range(channels):
+            plane = src_pixels[c * plane_size:(c + 1) * plane_size]
+            non_zero = sorted(int(v) for v in plane if v != 0)
+            bg = sorted_median(non_zero)
+            center = round_word(bg)
+            devs = sorted(abs(v - center) for v in non_zero)
+            mad = sorted_median(devs)
+            reject = round_word(bg + (1.0 / sigma) * (mad * 1.4826))
+            row_vals = []
+            for line in range(lines):
+                if vertical:
+                    row = sorted(int(plane[pos * w + line]) for pos in range(line_len))
+                else:
+                    row = sorted(int(plane[line * w + pos]) for pos in range(line_len))
+                kept = [v for v in row if v < reject]
+                val = bg - sorted_median(kept)
+                global_min = min(global_min, val)
+                row_vals.append(val)
+            raw_corrections.append([round_word(np_f32(np_f32(round_word(val - global_min)) * np_f32(amount)))
+                                    for val in row_vals])
+        out = [0.0] * len(src_pixels)
+        for c in range(channels):
+            plane = src_pixels[c * plane_size:(c + 1) * plane_size]
+            offsets = raw_corrections[c]
+            for y in range(h):
+                for x in range(w):
+                    idx = y * w + x
+                    off = offsets[x if vertical else y]
+                    out[c * plane_size + idx] = float(min(65535, int(plane[idx]) + off))
+        return (shape, bitpix), src_hdr, out
+
+    def np_f32(x):
+        return struct.unpack(">f", struct.pack(">f", x))[0]
+
+    cand_horiz = compare(evaluate(False), candidate)
+    ref_vert = compare(evaluate(True), reference)
+    return {
+        "pass": cand_horiz["pass"] and ref_vert["pass"],
+        "candidate_horizontal_exact": cand_horiz["pass"] and cand_horiz["different_pixels"] == 0,
+        "reference_vertical_exact": ref_vert["pass"] and ref_vert["different_pixels"] == 0,
+        "candidate_vs_horizontal": cand_horiz,
+        "reference_vs_vertical": ref_vert,
+    }
+
+
 def camera_codec_digest(candidate):
     module = candidate.with_name("siril-camera-codecs-v1.dll")
     return hashlib.sha256(module.read_bytes()).hexdigest() if module.is_file() else None
@@ -616,7 +735,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "dark", "geometry", "pixel", "registration", "formats", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "dark", "geometry", "pixel", "denoise", "registration", "formats", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -683,7 +802,7 @@ def main():
             group = report["cases"][label] = {}
             new = Path(tmp) / (label + "-candidate")
             new.mkdir()
-            error = GEOMETRY_ERRORS[fixture_args[0]][1] if generate is error_fixture else None
+            error = COMMAND_ERRORS[fixture_args[0]][1] if generate is error_fixture else None
             keep_failure = label.startswith(("format-", "camera-"))
             try:
                 generate(new, *fixture_args)
@@ -772,6 +891,10 @@ def main():
                                         result["pass"] &= self_check["pass"]
                                         result["candidate_source_check"] = netpbm_source_check(
                                             new / ("source." + fixture_args[0]), candidate_image)
+                                    if generate is denoise_fixture and name in ("bands", "bands_full") and not result["pass"] and fixture_args[0] > 0:
+                                        result["fixbanding_rotation_check"] = fixbanding_rotation_check(
+                                            read_fit(new / "source.fit"), DENOISE_COMMANDS[name],
+                                            reference_image, candidate_image)
                                     group[name] = result
                             except (OSError, ValueError, struct.error) as fault:
                                 group[name] = {"pass": False, "error": str(fault)}

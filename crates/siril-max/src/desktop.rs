@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod denoise;
+#[cfg(test)]
+mod interaction_tests;
 mod workbench;
 
 use gpui::{
@@ -63,6 +66,7 @@ enum Panel {
     Sequence,
     Preprocessing,
     Registration,
+    Denoise,
     Plot,
     Stacking,
     Console,
@@ -85,6 +89,7 @@ impl Panel {
             Self::Sequence => "Sequence",
             Self::Preprocessing => "Pre-processing",
             Self::Registration => "Registration",
+            Self::Denoise => "Denoise",
             Self::Plot => "Plot",
             Self::Stacking => "Stacking",
             Self::Console => "Console",
@@ -99,6 +104,7 @@ struct Document {
     view: View,
     header_cutoffs: bool,
     stack_result: bool,
+    denoise_undo: Option<Arc<FitsImage>>,
 }
 
 #[derive(Clone)]
@@ -132,6 +138,7 @@ struct Workspace {
     focus: FocusHandle,
     panel: Panel,
     docks: workbench::Docks,
+    denoise: denoise::Settings,
     document: Option<Document>,
     sequence: Option<ActiveSequence>,
     stack_method: StackMethod,
@@ -170,6 +177,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             panel: Panel::Conversion,
             docks: workbench::Docks::default(),
+            denoise: Default::default(),
             document: None,
             sequence: None,
             stack_method: StackMethod::Sum,
@@ -322,6 +330,7 @@ impl Workspace {
                             view,
                             header_cutoffs,
                             stack_result: false,
+                            denoise_undo: None,
                         });
                         if this.classic || !same_sequence || !same_geometry {
                             this.native_size = false;
@@ -463,6 +472,7 @@ impl Workspace {
                             view,
                             header_cutoffs: false,
                             stack_result: false,
+                            denoise_undo: None,
                         });
                         window.set_window_title(&format!("{label} — Siril Max"));
                         this.message(format!("Saved {label}"), false);
@@ -791,6 +801,7 @@ impl Workspace {
                             view,
                             header_cutoffs: false,
                             stack_result: true,
+                            denoise_undo: None,
                         });
                         this.native_size = false;
                         window.set_window_title("Unsaved stacking result — Siril Max");
@@ -885,7 +896,7 @@ impl Workspace {
         self.status = format!("Saving {}…", file_label(&path));
         cx.notify();
         let job = cx.background_executor().spawn(async move {
-            let result = fits.save(&path, overwrite);
+            let result = fits.save_processed_image(&path, overwrite);
             (path, result)
         });
         cx.spawn_in(window, async move |entity, cx| {
@@ -1561,9 +1572,25 @@ impl Workspace {
             )
             .child(toolbar_button("open-recent", "▾", false))
             .child(toolbar_button("working-directory", "⌂", false))
-            .child(toolbar_button("undo", "↶", false))
+            .child({
+                let undo = enabled
+                    && self
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| d.denoise_undo.is_some());
+                toolbar_button("undo", "↶", undo).when(undo, |b| {
+                    b.on_click(cx.listener(|this, _, w, cx| this.filter_image(true, w, cx)))
+                })
+            })
             .child(toolbar_button("redo", "↷", false))
-            .child(toolbar_button("processing", "⋯ ▾", false))
+            .child(
+                toolbar_button("processing", "Denoise", enabled).when(enabled, |b| {
+                    b.on_click(cx.listener(|this, _, _, cx| {
+                        this.panel = Panel::Denoise;
+                        cx.notify();
+                    }))
+                }),
+            )
             .child(toolbar_button("scripts", "⋯ ▾", false))
             .child(
                 div()
@@ -1778,7 +1805,9 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .p_3();
-        if panel == Panel::Conversion {
+        if panel == Panel::Denoise {
+            self.denoise_panel(content, cx)
+        } else if panel == Panel::Conversion {
             if self.classic {
                 self.conversion_panel(content, cx)
             } else {
@@ -2539,6 +2568,7 @@ fn control(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .px_2()
         .py_1()
         .rounded_sm()

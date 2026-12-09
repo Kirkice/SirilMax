@@ -76,7 +76,7 @@ def case_row(group, name, fixture):
         criterion = ("Match the pinned exit code and format/version output, script completion, "
                      "expected diagnostic or exact FITS product as applicable.")
     elif fixture is stack.error_fixture:
-        script, diagnostic = stack.GEOMETRY_ERRORS[name]
+        script, diagnostic = stack.COMMAND_ERRORS[name]
         links += ['command/' + script.splitlines()[-1].split()[0].lower()]
         if script.startswith('load '):
             links += ['command/load']
@@ -113,8 +113,8 @@ def case_row(group, name, fixture):
             if name == 'integration':
                 links += ['command/stack']
                 behavior += '; stack registered frames with sum'
-        elif fixture is stack.pixel_fixture:
-            command = stack.PIXEL_COMMANDS[name]
+        elif fixture in (stack.pixel_fixture, stack.denoise_fixture):
+            command = (stack.PIXEL_COMMANDS if fixture is stack.pixel_fixture else stack.DENOISE_COMMANDS)[name]
             links += ['command/load', 'command/save', 'command/' + command.split()[0]]
             behavior = 'load FITS; ' + command + '; save FITS'
         elif fixture is stack.geometry_fixture:
@@ -153,6 +153,13 @@ def accepted_deviation(approval, reference, evidence):
                 and check.get('diagnostic_exact') is True
                 and check.get('no_script_execution') is True
                 and check.get('new_files') == [])
+    if approval['check'] == 'fixbanding-uninitialized-rotation':
+        check = evidence.get('fixbanding_rotation_check') or {}
+        return (evidence.get('pixel_tolerance') == 0
+                and evidence.get('metadata_differences') == {}
+                and check.get('pass') is True
+                and check.get('candidate_horizontal_exact') is True
+                and check.get('reference_vertical_exact') is True)
     if approval['check'] != 'pnm-source':
         raise ValueError(f"unknown deviation check: {approval['check']}")
     source = evidence.get('candidate_source_check') or {}
