@@ -130,6 +130,252 @@ pub(crate) fn extract_sequence(
     result
 }
 
+const XTRANS_AF_MATRIX_STR: &[u8; 72] =
+    b"G0-G0-G3-G3---G--GG1-G1-G0-G0---G--GG2-G2-G1-G1---G--GG3-G3-G2-G2---G--G";
+
+#[derive(Clone, Copy)]
+struct XtransRect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+struct XtransCameraSpec {
+    model: &'static str,
+    af: XtransRect,
+    sample: XtransRect,
+}
+
+const SUPPORTED_XTRANS: &[XtransCameraSpec] = &[
+    XtransCameraSpec {
+        model: "Fujifilm X-T1",
+        af: XtransRect { x: 1480, y: 997, w: 1972, h: 1313 },
+        sample: XtransRect { x: 1992, y: 990, w: 2048, h: 2048 },
+    },
+    XtransCameraSpec {
+        model: "Fujifilm X-T2",
+        af: XtransRect { x: 1510, y: 504, w: 3009, h: 3019 },
+        sample: XtransRect { x: 1992, y: 990, w: 2048, h: 2048 },
+    },
+    XtransCameraSpec {
+        model: "Fujifilm X-T20",
+        af: XtransRect { x: 1510, y: 504, w: 3009, h: 3019 },
+        sample: XtransRect { x: 1992, y: 990, w: 2048, h: 2048 },
+    },
+    XtransCameraSpec {
+        model: "Fujifilm X-Pro2",
+        af: XtransRect { x: 1510, y: 504, w: 3009, h: 3019 },
+        sample: XtransRect { x: 1992, y: 990, w: 2048, h: 2048 },
+    },
+    XtransCameraSpec {
+        model: "Fujifilm X-E3",
+        af: XtransRect { x: 1510, y: 504, w: 3009, h: 3019 },
+        sample: XtransRect { x: 1992, y: 990, w: 2048, h: 2048 },
+    },
+    XtransCameraSpec {
+        model: "Fujifilm X-H1",
+        af: XtransRect { x: 1510, y: 504, w: 3009, h: 3019 },
+        sample: XtransRect { x: 1992, y: 990, w: 2048, h: 2048 },
+    },
+];
+
+fn build_xtrans_af_matrix(pattern: &str) -> Option<[[u8; 6]; 12]> {
+    let pat = pattern.as_bytes();
+    if pat.len() < 36 {
+        return None;
+    }
+    for i in (0..36).step_by(6) {
+        let mut matched = true;
+        for j in 0..36 {
+            let p_is_g = pat[j] == b'G';
+            let m_is_dash = XTRANS_AF_MATRIX_STR[j + i] == b'-';
+            if (p_is_g && m_is_dash) || (!p_is_g && !m_is_dash) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let mut af_matrix = [[0u8; 6]; 12];
+            for k in 0..72 {
+                af_matrix[k / 6][k % 6] = if k < 72 - i {
+                    XTRANS_AF_MATRIX_STR[k + i]
+                } else {
+                    XTRANS_AF_MATRIX_STR[k + i - 72]
+                };
+            }
+            return Some(af_matrix);
+        }
+    }
+    None
+}
+
+fn xtrans_pixel_type(af: XtransRect, x: usize, y: usize, af_matrix: &[[u8; 6]; 12]) -> u8 {
+    if x >= af.x && x <= af.x + af.w && y >= af.y && y <= af.y + af.h {
+        af_matrix[y % 12][x % 6]
+    } else {
+        b'X'
+    }
+}
+
+/// Port of Siril `fix_xtrans_ac` (`src/algos/fix_xtrans_af.c`).
+/// Repairs Fujifilm X-Trans phase-detect autofocus pixel offset in a single-channel CFA image.
+pub fn fix_xtrans_ac(
+    frame: &mut FitsImage,
+    pref_af: Option<(usize, usize, usize, usize)>,
+    pref_sample: Option<(usize, usize, usize, usize)>,
+) -> io::Result<()> {
+    let width = frame.width() as usize;
+    let height = frame.height() as usize;
+    let instrume = frame.keyword("INSTRUME").unwrap_or("").trim();
+    let (af, sam) = if let Some(spec) = SUPPORTED_XTRANS
+        .iter()
+        .find(|s| s.model.eq_ignore_ascii_case(instrume))
+    {
+        (spec.af, spec.sample)
+    } else if let Some((ax, ay, aw, ah)) = pref_af.filter(|&(_, _, w, h)| w != 0 && h != 0) {
+        if let Some((_, _, sw, sh)) = pref_sample
+            && (sw > width || sh > height)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Sample box cannot be bigger than the image.",
+            ));
+        }
+        if aw > width || ah > height {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AF box cannot be bigger than the image.",
+            ));
+        }
+        let af = XtransRect { x: ax, y: ay, w: aw, h: ah };
+        let sam = match pref_sample {
+            Some((sx, sy, sw, sh)) if sw != 0 && sh != 0 => XtransRect { x: sx, y: sy, w: sw, h: sh },
+            _ => XtransRect {
+                x: 0,
+                y: 0,
+                w: width.saturating_sub(1),
+                h: height.saturating_sub(1),
+            },
+        };
+        (af, sam)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Fix X-Trans: Unknown camera and no information available in preferences.",
+        ));
+    };
+
+    let pattern = frame.keyword("BAYERPAT").unwrap_or("").trim().to_string();
+    let af_matrix = build_xtrans_af_matrix(&pattern).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "This CFA pattern cannot be handled by fix_xtrans_ac.",
+        )
+    })?;
+
+    let read_bottom_up = frame.keyword("ROWORDER") == Some("BOTTOM-UP");
+    if read_bottom_up {
+        frame.flip_axes(false, true)?;
+    }
+
+    let mut nfsum = [0.0_f64; 4];
+    let mut nfcount = [0_usize; 4];
+    let mut afsum = [0.0_f64; 4];
+    let mut afcount = [0_usize; 4];
+
+    {
+        let plane = frame
+            .plane(0)
+            .ok_or_else(|| io::Error::other("missing image plane"))?;
+        let y_end = (sam.y + sam.h).min(height.saturating_sub(1));
+        let x_end = (sam.x + sam.w).min(width.saturating_sub(1));
+        for y in sam.y..=y_end {
+            for x in sam.x..=x_end {
+                let pixel = plane[x + y * width];
+                match xtrans_pixel_type(af, x, y, &af_matrix) {
+                    b'G' => {
+                        for f in 0..4 {
+                            nfcount[f] += 1;
+                            nfsum[f] += pixel;
+                        }
+                    }
+                    t @ b'0'..=b'3' => {
+                        let af_idx = (t - b'0') as usize;
+                        for f in 0..4 {
+                            if f == af_idx {
+                                afcount[f] += 1;
+                                afsum[f] += pixel;
+                            } else {
+                                nfcount[f] += 1;
+                                nfsum[f] += pixel;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut best_fudge = 0.0_f32;
+    let mut best_af_type = 0u8;
+    for f in 0..4 {
+        if nfcount[f] == 0 || afcount[f] == 0 {
+            if read_bottom_up {
+                let _ = frame.flip_axes(false, true);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Failed to sample enough pixels for AF type {f}."),
+            ));
+        }
+        let nfmean = (nfsum[f] / nfcount[f] as f64) as f32;
+        let afmean = (afsum[f] / afcount[f] as f64) as f32;
+        let fudge = afmean - nfmean;
+        if fudge.abs() > best_fudge.abs() {
+            best_fudge = fudge;
+            best_af_type = b'0' + f as u8;
+        }
+    }
+
+    let is_float = frame.bitpix() < 0;
+    let plane = frame
+        .plane_mut(0)
+        .ok_or_else(|| io::Error::other("missing image plane"))?;
+    if is_float {
+        for y in 0..height {
+            for x in 0..width {
+                if xtrans_pixel_type(af, x, y, &af_matrix) == best_af_type {
+                    let v = plane[x + y * width] as f32 - best_fudge;
+                    plane[x + y * width] = f64::from(v);
+                }
+            }
+        }
+    } else {
+        let fudgew = best_fudge as u16;
+        let frac = best_fudge - f32::from(fudgew);
+        // Deterministic LCG for fractional dithering on integer images
+        let mut rng_state: u32 = 1;
+        for y in 0..height {
+            for x in 0..width {
+                if xtrans_pixel_type(af, x, y, &af_matrix) == best_af_type {
+                    rng_state = rng_state.wrapping_mul(1103515245).wrapping_add(12345);
+                    let r = ((rng_state >> 16) & 0x7fff) as f32 / 32767.0_f32;
+                    let delta = if r >= frac { fudgew } else { fudgew.saturating_add(1) };
+                    let cur = plane[x + y * width] as u16;
+                    plane[x + y * width] = f64::from(cur.saturating_sub(delta));
+                }
+            }
+        }
+    }
+
+    if read_bottom_up {
+        frame.flip_axes(false, true)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

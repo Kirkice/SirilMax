@@ -63,9 +63,30 @@ fn invalid() -> io::Error {
 
 enum Value {
     Group(BTreeMap<String, Value>),
+    List(Vec<Value>),
     Integer(i64),
     Bool(bool),
     Other,
+}
+
+fn parse_rect(val: Option<&Value>) -> Option<(usize, usize, usize, usize)> {
+    let Value::List(items) = val? else {
+        return None;
+    };
+    if items.len() != 4 {
+        return None;
+    }
+    let mut out = [0usize; 4];
+    for (slot, item) in out.iter_mut().zip(items.iter()) {
+        let Value::Integer(v) = item else {
+            return None;
+        };
+        if *v < 0 {
+            return None;
+        }
+        *slot = *v as usize;
+    }
+    Some((out[0], out[1], out[2], out[3]))
 }
 
 fn parse(source: &str) -> Option<SessionOptions> {
@@ -78,6 +99,39 @@ fn parse(source: &str) -> Option<SessionOptions> {
         }
         if let Some(Value::Bool(check)) = misc.get("check_requires") {
             options.check_requires = *check;
+        }
+    }
+    if let Some(Value::Group(debayer)) = root.get("debayer-settings") {
+        if let Some(Value::Bool(v)) = debayer.get("use_bayer_header") {
+            options.use_bayer_header = *v;
+        }
+        if let Some(Value::Integer(v)) = debayer.get("bayer_pattern") {
+            if *v >= 0 {
+                options.bayer_pattern = *v as u32;
+            }
+        }
+        if let Some(Value::Bool(v)) = debayer.get("roworder_top_down") {
+            options.roworder_top_down = *v;
+        }
+        for (axis, key) in ["x_bayer_offset", "y_bayer_offset"].into_iter().enumerate() {
+            if let Some(Value::Integer(v)) = debayer.get(key)
+                && let Ok(value) = i32::try_from(*v)
+            {
+                options.bayer_offset[axis] = value;
+            }
+        }
+        if let Some(Value::Integer(v)) = debayer.get("debayer_algo") {
+            if *v >= 0 {
+                options.debayer_algo = *v as u32;
+            }
+        }
+    }
+    if let Some(Value::Group(prepro)) = root.get("prepro-settings") {
+        if let Some(rect) = parse_rect(prepro.get("xtrans_af")) {
+            options.xtrans_af = Some(rect);
+        }
+        if let Some(rect) = parse_rect(prepro.get("xtrans_sample")) {
+            options.xtrans_sample = Some(rect);
         }
     }
     Some(options)
@@ -163,8 +217,9 @@ impl<'a> Parser<'a> {
         for (open, end) in [('[', ']'), ('(', ')')] {
             if self.take(open) {
                 self.trim()?;
+                let mut items = Vec::new();
                 while !self.take(end) {
-                    self.value(depth + 1)?;
+                    items.push(self.value(depth + 1)?);
                     self.trim()?;
                     if self.take(end) {
                         break;
@@ -174,7 +229,7 @@ impl<'a> Parser<'a> {
                     }
                     self.trim()?;
                 }
-                return Some(Value::Other);
+                return Some(Value::List(items));
             }
         }
         if self.take('"') {
@@ -234,10 +289,17 @@ mod tests {
             /* misc-settings = { FITS_type = 0; }; */
             misc-settings: { check_requires = false; FITS_type = 0x1; scripts_paths=("a", "b"); };
             prepro-settings = { xtrans_af = [0, 0, 1, 1]; };
+            debayer-settings = { bayer_pattern = 1; debayer_algo = 4; use_bayer_header = false;
+                roworder_top_down = false; x_bayer_offset = 1; y_bayer_offset = -1; };
         "#,
         )
         .unwrap();
         assert!(!opts.force_16bit && !opts.check_requires);
+        assert_eq!(opts.xtrans_af, Some((0, 0, 1, 1)));
+        assert_eq!(opts.debayer_algo, 4);
+        assert_eq!(opts.bayer_pattern, 1);
+        assert_eq!(opts.bayer_offset, [1, -1]);
+        assert!(!opts.use_bayer_header && !opts.roworder_top_down);
         let opts = parse("misc-settings = { FITS_type = 0; };").unwrap();
         assert!(opts.force_16bit && opts.check_requires);
         assert!(parse("misc-settings = { FITS_type = 0;").is_none());

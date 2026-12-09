@@ -4,17 +4,63 @@
 //! (bottom row first), with planes stored consecutively.
 
 mod denoise;
+mod ops;
+pub use ops::ImageOp;
 
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, Write},
     path::Path,
 };
 
 const BLOCK: usize = 2880;
 const MAX_HEADER_BLOCKS: usize = 256;
 pub(crate) const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+pub(crate) struct HduInfo {
+    pub is_image: bool,
+    pub width: u32,
+    pub height: u32,
+    pub channels: usize,
+    pub bitpix: i32,
+    pub header_bytes: u64,
+    pub data_bytes: u64,
+    pub naxis: u8,
+}
+
+pub(crate) fn peek_hdu_header(mut reader: impl Read + Seek) -> io::Result<HduInfo> {
+    let start = reader.stream_position()?;
+    let (header, _) = read_header_inner(&mut reader, true)?;
+    let end = reader.stream_position()?;
+    let naxis: u8 = header.get("NAXIS").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let channels = match naxis {
+        2 => 1,
+        3 => header.get("NAXIS3").and_then(|v| v.parse().ok()).unwrap_or(1),
+        _ => 1,
+    };
+    let width = header.get("NAXIS1").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let height = header.get("NAXIS2").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let bitpix: i32 = header.get("BITPIX").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let count: u64 = header.get("NAXIS1").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        * header.get("NAXIS2").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        * if naxis > 2 {
+            header.get("NAXIS3").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1)
+        } else {
+            1
+        };
+    let data_bytes = count * (bitpix.unsigned_abs() as u64 / 8);
+    let is_image = header.contains_key("SIMPLE") || header.contains_key("XTENSION");
+    Ok(HduInfo {
+        is_image,
+        width,
+        height,
+        channels,
+        bitpix,
+        header_bytes: end - start,
+        data_bytes: data_bytes.next_multiple_of(BLOCK as u64),
+        naxis,
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct FitsImage {
@@ -45,11 +91,25 @@ impl FitsImage {
     }
 
     pub fn read(mut reader: impl Read) -> io::Result<Self> {
-        let (header, cards) = read_header(&mut reader)?;
-        if header.get("SIMPLE").map(String::as_str) != Some("T") {
-            return Err(invalid(
-                "not a standard FITS primary HDU (SIMPLE must be T)",
-            ));
+        Self::read_hdu(&mut reader, false)
+    }
+
+    pub(crate) fn read_hdu(mut reader: impl Read, allow_extension: bool) -> io::Result<Self> {
+        let (header, cards) = read_header_inner(&mut reader, allow_extension)?;
+        if !allow_extension {
+            if header.get("SIMPLE").map(String::as_str) != Some("T") {
+                return Err(invalid(
+                    "not a standard FITS primary HDU (SIMPLE must be T)",
+                ));
+            }
+        } else {
+            let is_primary = header.get("SIMPLE").map(String::as_str) == Some("T");
+            let is_image_ext = header
+                .get("XTENSION")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("IMAGE"));
+            if !is_primary && !is_image_ext {
+                return Err(invalid("expected FITS primary or IMAGE extension HDU"));
+            }
         }
         if header.get("GROUPS").is_some_and(|value| value == "T") {
             return Err(unsupported("FITS random groups are not supported"));
@@ -151,19 +211,58 @@ impl FitsImage {
     /// Write the decoded primary HDU with the input BITPIX and scaling.
     /// Removes stale checksums and rejects files with extension data.
     pub fn write(&self, writer: impl Write) -> io::Result<()> {
-        self.write_pixels(writer, false)
+        self.write_pixels(writer, false, false)
     }
 
-    fn write_pixels(&self, mut writer: impl Write, scale_byte: bool) -> io::Result<()> {
-        if self.has_extensions {
+    pub(crate) fn write_hdu(&self, writer: impl Write, as_extension: bool) -> io::Result<()> {
+        self.write_pixels(writer, false, as_extension)
+    }
+
+    fn write_pixels(
+        &self,
+        mut writer: impl Write,
+        scale_byte: bool,
+        as_extension: bool,
+    ) -> io::Result<()> {
+        if self.has_extensions && !as_extension {
             return Err(unsupported(
                 "saving FITS with extension HDUs is not yet supported",
             ));
         }
         let mut header_bytes = 0;
+        let mut inserted_ext_meta = false;
+        let has_pcount = self.header.contains_key("PCOUNT");
+        let has_gcount = self.header.contains_key("GCOUNT");
         for card in &self.cards {
             if matches!(&card[..8], b"CHECKSUM" | b"DATASUM ") {
                 continue;
+            }
+            if as_extension && &card[..8] == b"SIMPLE  " {
+                let ext = make_card("XTENSION", "'IMAGE   '");
+                writer.write_all(&ext)?;
+                header_bytes += 80;
+                continue;
+            }
+            if as_extension && !inserted_ext_meta && &card[..3] == b"END" {
+                if !has_pcount {
+                    writer.write_all(&make_card("PCOUNT", "0"))?;
+                    header_bytes += 80;
+                }
+                if !has_gcount {
+                    writer.write_all(&make_card("GCOUNT", "1"))?;
+                    header_bytes += 80;
+                }
+                inserted_ext_meta = true;
+            }
+            if &card[..8] == b"END     "
+                && self.keyword("BAYERPAT").is_some_and(|pattern| !pattern.is_empty())
+            {
+                for key in ["XBAYROFF", "YBAYROFF"] {
+                    if !self.header.contains_key(key) {
+                        writer.write_all(&make_card(key, "0"))?;
+                        header_bytes += 80;
+                    }
+                }
             }
             writer.write_all(card)?;
             header_bytes += 80;
@@ -234,7 +333,7 @@ impl FitsImage {
     pub fn save_processed_image(&self, path: impl AsRef<Path>, overwrite: bool) -> io::Result<()> {
         let scale_byte = self.bitpix == 8 && self.min_max.1 > 255. && self.unscaled_integer();
         crate::output::write_atomic(path.as_ref(), overwrite, |writer| {
-            self.write_pixels(writer, scale_byte)
+            self.write_pixels(writer, scale_byte, false)
         })
     }
 
@@ -733,6 +832,13 @@ impl FitsImage {
         let size = self.width as usize * self.height as usize;
         Some(&self.samples[channel * size..(channel + 1) * size])
     }
+    pub(crate) fn plane_mut(&mut self, channel: usize) -> Option<&mut [f64]> {
+        if channel >= self.channels {
+            return None;
+        }
+        let size = self.width as usize * self.height as usize;
+        Some(&mut self.samples[channel * size..(channel + 1) * size])
+    }
 }
 
 fn make_card(key: &str, value: &str) -> [u8; 80] {
@@ -754,14 +860,18 @@ fn pad(writer: &mut impl Write, bytes: usize, byte: u8) -> io::Result<()> {
 
 type Header = (BTreeMap<String, String>, Vec<[u8; 80]>);
 
-fn read_header(reader: &mut impl Read) -> io::Result<Header> {
+fn read_header_inner(reader: &mut impl Read, allow_extension: bool) -> io::Result<Header> {
     let mut block = [0; BLOCK];
     let mut header = BTreeMap::new();
     let mut cards = Vec::new();
     for index in 0..MAX_HEADER_BLOCKS {
         reader.read_exact(&mut block)?;
-        if index == 0 && !block.starts_with(b"SIMPLE  = ") {
-            return Err(invalid("missing FITS SIMPLE first card"));
+        if index == 0 {
+            let is_primary = block.starts_with(b"SIMPLE  = ");
+            let is_ext = allow_extension && block.starts_with(b"XTENSION= ");
+            if !is_primary && !is_ext {
+                return Err(invalid("missing FITS SIMPLE first card"));
+            }
         }
         for card in block.chunks_exact(80) {
             cards.push(card.try_into().unwrap());

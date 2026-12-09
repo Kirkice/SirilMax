@@ -4,7 +4,6 @@
 // Sample-range conversion follows Siril src/algos/demosaicing_rtp.cpp.
 
 use crate::{
-    cfa,
     fits::{FitsImage, MAX_SAMPLES},
 };
 use std::io;
@@ -16,8 +15,7 @@ const TILE: usize = 194;
 const BORDER: usize = 9;
 const STEP: usize = TILE - 2 * BORDER;
 
-pub(crate) fn debayer(image: &FitsImage) -> io::Result<FitsImage> {
-    let filter = cfa::filters(image)?;
+pub(crate) fn debayer_with_filter(image: &FitsImage, filter: [usize; 4]) -> io::Result<FitsImage> {
     let (w, h) = (image.width() as usize, image.height() as usize);
     if w < 2 || h < 2 || w * h > MAX_SAMPLES / 3 {
         return Err(io::Error::new(
@@ -303,7 +301,7 @@ mod tests {
             .collect();
         let image =
             FitsImage::from_unsigned(w as u32, h as u32, 1, false, input, &[("BAYERPAT", "RGGB")]);
-        let rgb = debayer(&image).unwrap();
+        let rgb = debayer_with_filter(&image, [0, 1, 1, 2]).unwrap();
         // Siril 0.99.11, set16bits + preprocess mosaic -debayer.
         let red = rgb.plane(0).unwrap();
         assert_eq!((red[342 * w + 9], red[342 * w + 187]), (4773., 14950.));
@@ -317,7 +315,7 @@ mod tests {
         let input = (0..w * h).map(|i| known[color(f, i % w, i / w)]).collect();
         let image =
             FitsImage::from_unsigned(w as u32, h as u32, 1, false, input, &[("BAYERPAT", "RGGB")]);
-        let rgb = debayer(&image).unwrap();
+        let rgb = debayer_with_filter(&image, f).unwrap();
         assert_eq!(rgb.channels(), 3);
         assert_eq!(rgb.keyword("BAYERPAT"), None);
         for (channel, expected) in known.into_iter().enumerate() {

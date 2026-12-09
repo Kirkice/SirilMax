@@ -161,9 +161,15 @@ pub fn stack_detailed(
         .map(|layer| sequence.integer_shifts(layer))
         .transpose()?;
     let mut ser = match sequence.kind() {
-        Kind::Regular => None,
+        Kind::Regular | Kind::FitsSequence => None,
         Kind::Ser => Some(Ser::open(ser_path(source))?),
         _ => return Err(unsupported("this sequence container cannot be stacked yet")),
+    };
+    let mut fitseq = match sequence.kind() {
+        Kind::FitsSequence => Some(crate::fitseq::FitSeq::open(
+            crate::fitseq::fitseq_path(source, sequence.name())?,
+        )?),
+        _ => None,
     };
     let reference_index = sequence.registration_reference();
     let reference_index = if selected.contains(&reference_index) {
@@ -171,7 +177,16 @@ pub fn stack_detailed(
     } else {
         selected[0]
     };
-    let reference = open_frame(source, sequence, reference_index, &mut ser)?;
+    let upscale = sequence.upscale_at_stacking();
+    let do_upscale = upscale > 1.05;
+    let reference = open_frame_upscaled(
+        source,
+        sequence,
+        reference_index,
+        &mut ser,
+        &mut fitseq,
+        upscale,
+    )?;
     if force_16bit && depth(&reference)? == Depth::Float {
         return Err(invalid(
             "32-bit inputs cannot be stacked with 16-bit output forced",
@@ -183,8 +198,16 @@ pub fn stack_detailed(
         || (normalize_output && options.method == Method::Average)
     {
         let cfa = sequence.kind() == Kind::Ser && reference.keyword("BAYERPAT").is_some();
-        let cache =
-            (normalization != Normalization::None).then(|| sequence.normalization_cache(cfa));
+        // When upscaling, Siril replaces the sequence with a freshly built
+        // temporary sequence whose cached statistics are empty (recomputed on
+        // the upscaled frames) and are discarded after stacking.
+        let cache = (normalization != Normalization::None).then(|| {
+            if do_upscale {
+                vec![[None; 3]; sequence.frames().len()]
+            } else {
+                sequence.normalization_cache(cfa)
+            }
+        });
         let mut statistics = Vec::new();
         let image = stack_blocks(
             reference,
@@ -197,10 +220,10 @@ pub fn stack_detailed(
                 cache: cache.as_deref(),
             },
             &mut statistics,
-            |index| open_frame(source, sequence, index, &mut ser),
+            |index| open_frame_upscaled(source, sequence, index, &mut ser, &mut fitseq, upscale),
             progress,
         )?;
-        let sequence = if statistics.is_empty() {
+        let sequence = if statistics.is_empty() || do_upscale {
             None
         } else {
             let mut updated = sequence.clone();
@@ -215,7 +238,7 @@ pub fn stack_detailed(
         if !progress(Progress { done, total }) {
             return Err(cancelled());
         }
-        let frame = open_frame(source, sequence, index, &mut ser)?;
+        let frame = open_frame_upscaled(source, sequence, index, &mut ser, &mut fitseq, upscale)?;
         stack.add(
             &frame,
             shifts.as_ref().map_or((0, 0), |shifts| shifts[index]),
@@ -261,6 +284,68 @@ pub(crate) fn open_frame(
     }
 }
 
+fn open_frame_upscaled(
+    path: &Path,
+    sequence: &Sequence,
+    index: usize,
+    ser: &mut Option<Ser<BufReader<File>>>,
+    fitseq: &mut Option<crate::fitseq::FitSeq>,
+    upscale: f64,
+) -> io::Result<FitsImage> {
+    let mut frame = if let Some(fs) = fitseq {
+        fs.read_frame(index)?
+    } else {
+        open_frame(path, sequence, index, ser)?
+    };
+    if upscale > 1.05 {
+        frame = upscale_nearest(&frame, upscale)?;
+    }
+    Ok(frame)
+}
+
+fn upscale_nearest(image: &FitsImage, factor: f64) -> io::Result<FitsImage> {
+    let sw = image.width() as usize;
+    let sh = image.height() as usize;
+    let dw = (sw as f64 * factor).round() as usize;
+    let dh = (sh as f64 * factor).round() as usize;
+    if dw == 0 || dh == 0 {
+        return Err(invalid("invalid upscale dimensions"));
+    }
+    let channels = image.channels();
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(dw * dh * channels)
+        .map_err(io::Error::other)?;
+    let scale_x = sw as f64 / dw as f64;
+    let scale_y = sh as f64 / dh as f64;
+    for layer in 0..channels {
+        let plane = image.plane(layer).unwrap();
+        for dy in 0..dh {
+            let sy = (((dy as f64) * scale_y).floor() as usize).min(sh - 1);
+            let src_row = sy * sw;
+            for dx in 0..dw {
+                let sx = (((dx as f64) * scale_x).floor() as usize).min(sw - 1);
+                samples.push(plane[src_row + sx]);
+            }
+        }
+    }
+    let bitpix = if image.unscaled_float() {
+        -32
+    } else if image.bitpix() == 8 {
+        8
+    } else {
+        16
+    };
+    let mut out = image.processed_layout((dw as u32, dh as u32, channels), bitpix, samples, None);
+    for key in ["XPIXSZ", "YPIXSZ", "PIXSIZE1", "PIXSIZE2"] {
+        if let Some(v) = image.keyword(key).and_then(|s| s.parse::<f64>().ok()) {
+            let scaled = format!("{}", v / factor);
+            out.set_card(key, &scaled, &scaled);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Depth {
     Byte,
@@ -276,20 +361,10 @@ fn depth(image: &FitsImage) -> io::Result<Depth> {
             Depth::Short
         })
     } else if image.unscaled_float() {
-        if image
-            .keyword("PROGRAM")
-            .is_some_and(|p| p.to_ascii_lowercase().starts_with("siril"))
-            || image.min_max().1 <= 1.0
-        {
-            Ok(Depth::Float)
-        } else {
-            Err(unsupported(
-                "stacking non-normalized float FITS is not yet supported",
-            ))
-        }
+        Ok(Depth::Float)
     } else {
         Err(unsupported(
-            "stacking supports 8/16-bit integer or normalized 32-bit float input",
+            "stacking supports 8/16-bit integer or 32-bit float input",
         ))
     }
 }

@@ -32,6 +32,48 @@
       "check": "fixbanding-uninitialized-rotation",
       "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
       "reason": "The pinned CLI process_fixbanding allocates struct banding_data with malloc without initializing applyRotation, causing non-zero heap residue to trigger vertical banding rotation. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels."
+    },
+    "compare/denoise-uint16-rgb/bands_full": {
+      "approved_by": "user",
+      "check": "fixbanding-uninitialized-rotation",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Same upstream uninitialized applyRotation in process_fixbanding (malloc without zeroing) as compare/denoise-uint16-rgb/bands. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels."
+    },
+    "compare/demosaic-xtrans-top-uint16/rgb_00001": {
+      "approved_by": "user",
+      "check": "xtrans-uninitialized-homo-fringe",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Pinned librtprocess markesteijn.cc aliases homo with lab without zeroing outside [6, mrow-6)x[6, mcol-6); the 5x5 homogeneity sum reads uninitialized bytes affecting border distances 8-10 px. Accept deterministic zero-initialized homo when layout, metadata, border 0-7 px, and all interior pixels >=11 px match exactly."
+    },
+    "compare/demosaic-xtrans-top-uint16/pp_light_0001": {
+      "approved_by": "user",
+      "check": "xtrans-uninitialized-homo-fringe",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (preprocess -debayer)."
+    },
+    "compare/demosaic-xtrans-bottom-float32/rgb_00001": {
+      "approved_by": "user",
+      "check": "xtrans-uninitialized-homo-fringe",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (float32 BOTTOM-UP convert -debayer)."
+    },
+    "compare/demosaic-xtrans-bottom-float32/pp_light_0001": {
+      "approved_by": "user",
+      "check": "xtrans-uninitialized-homo-fringe",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (float32 BOTTOM-UP preprocess -debayer)."
+    },
+    "compare/demosaic-xtrans-tiles-uint16/rgb_00001": {
+      "approved_by": "user",
+      "check": "xtrans-uninitialized-homo-fringe",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (multi-tile uint16 convert -debayer)."
+    },
+    "compare/demosaic-xtrans-tiles-uint16/pp_light_0001": {
+      "approved_by": "user",
+      "check": "xtrans-uninitialized-homo-fringe",
+      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (multi-tile uint16 preprocess -debayer)."
     }
   },
   "requirements": [

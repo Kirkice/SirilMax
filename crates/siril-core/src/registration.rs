@@ -48,7 +48,7 @@ pub fn image_pattern(
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> io::Result<Registration> {
     let mut ser = match sequence.kind() {
-        Kind::Regular => None,
+        Kind::Regular | Kind::FitsSequence => None,
         Kind::Ser => Some(Ser::open(ser_path(source))?),
         _ => {
             return Err(io::Error::new(
@@ -56,6 +56,12 @@ pub fn image_pattern(
                 "unsupported sequence container for DFT registration",
             ));
         }
+    };
+    let mut fitseq = match sequence.kind() {
+        Kind::FitsSequence => Some(crate::fitseq::FitSeq::open(
+            crate::fitseq::fitseq_path(source, sequence.name())?,
+        )?),
+        _ => None,
     };
     let selection = options.selection;
     if !(2..=4096).contains(&selection.edge) {
@@ -78,7 +84,7 @@ pub fn image_pattern(
         return Err(cancelled());
     }
     let top_down = ser.is_some();
-    let image = open_frame(source, sequence, first, &mut ser)?;
+    let image = open_reg_frame(source, sequence, first, &mut ser, &mut fitseq)?;
     let channels = image.channels();
     let tag = if sequence.kind() == Kind::Ser && image.keyword("BAYERPAT").is_some() {
         '*'
@@ -119,7 +125,7 @@ pub fn image_pattern(
         if !progress(done, total) {
             return Err(cancelled());
         }
-        let image = open_frame(source, sequence, i, &mut ser)?;
+        let image = open_reg_frame(source, sequence, i, &mut ser, &mut fitseq)?;
         if (image.width(), image.height(), image.channels()) != dimensions {
             return Err(invalid(
                 "sequence frames must have equal image dimensions and channels",
@@ -208,7 +214,7 @@ pub fn global_star_translation(
         return Err(invalid("minimum star pairs must be between 3 and 2000"));
     }
     let mut ser = match sequence.kind() {
-        Kind::Regular => None,
+        Kind::Regular | Kind::FitsSequence => None,
         Kind::Ser => Some(Ser::open(ser_path(source))?),
         _ => {
             return Err(io::Error::new(
@@ -216,6 +222,12 @@ pub fn global_star_translation(
                 "unsupported sequence container for global star alignment",
             ));
         }
+    };
+    let mut fitseq = match sequence.kind() {
+        Kind::FitsSequence => Some(crate::fitseq::FitSeq::open(
+            crate::fitseq::fitseq_path(source, sequence.name())?,
+        )?),
+        _ => None,
     };
     let reference = sequence.registration_reference();
     let selected: Vec<_> = sequence
@@ -232,7 +244,7 @@ pub fn global_star_translation(
         return Err(cancelled());
     }
 
-    let image = open_frame(source, sequence, reference, &mut ser)?;
+    let image = open_reg_frame(source, sequence, reference, &mut ser, &mut fitseq)?;
     let dimensions = (image.width(), image.height(), image.channels());
     let layer = if image.channels() == 1 {
         0
@@ -257,7 +269,6 @@ pub fn global_star_translation(
     let mut done = 1;
     let mut rejected = 0;
     let mut registered = sequence.clone();
-    registered.set_reference(Some(reference))?;
     registered.set_included(reference, true)?;
     for index in selected {
         if index == reference {
@@ -266,7 +277,7 @@ pub fn global_star_translation(
         if !progress(done, total) {
             return Err(cancelled());
         }
-        let image = open_frame(source, sequence, index, &mut ser)?;
+        let image = open_reg_frame(source, sequence, index, &mut ser, &mut fitseq)?;
         if (image.width(), image.height(), image.channels()) != dimensions {
             return Err(invalid(
                 "sequence frames must have equal image dimensions and channels",
@@ -292,9 +303,28 @@ pub fn global_star_translation(
         return Err(cancelled());
     }
     registered.replace_registration_layer(tag, dimensions.2, &rows)?;
+    let best_frame = if sequence.reference().is_some() {
+        reference
+    } else {
+        // Match upstream `sequence_find_refimage` called in `end_register_idle`
+        // when `seq->reference_image == -1`: pick the included frame with minimum FWHM > 0.
+        let mut best = reference;
+        let mut best_fwhm = f64::INFINITY;
+        for (idx, row) in rows.iter().enumerate() {
+            if !registered.frames()[idx].included() {
+                continue;
+            }
+            if row[2] > 0.0 && row[2] < best_fwhm {
+                best_fwhm = row[2];
+                best = idx;
+            }
+        }
+        best
+    };
+    registered.set_reference(Some(best_frame))?;
     Ok(Registration {
         sequence: registered,
-        best_frame: reference,
+        best_frame,
         layer: tag,
         rejected,
     })
@@ -328,10 +358,10 @@ pub(crate) fn global_star_resampled_sequence(
     drizzle: bool,
     mut progress: impl FnMut(usize, usize) -> bool,
 ) -> io::Result<AlignedSequence> {
-    if sequence.kind() != Kind::Regular {
+    if !matches!(sequence.kind(), Kind::Regular | Kind::FitsSequence) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "registered output currently requires a regular FITS sequence",
+            "registered output requires a regular FITS or FITS cube sequence",
         ));
     }
     if !(model.min_pairs()..=2000).contains(&options.minimum_pairs) {
@@ -354,17 +384,31 @@ pub(crate) fn global_star_resampled_sequence(
     if !progress(0, total) {
         return Err(cancelled());
     }
-    let open = |index| -> io::Result<FitsImage> {
-        FitsImage::open(sequence.frame_path(path, index, "fit")?)
+    let mut fitseq_in = if sequence.kind() == Kind::FitsSequence {
+        Some(crate::fitseq::FitSeq::open(
+            crate::fitseq::fitseq_path(path, sequence.name())?,
+        )?)
+    } else {
+        None
     };
-    let image = open(reference)?;
+    let image = if let Some(fs) = fitseq_in.as_mut() {
+        fs.read_frame(reference)?
+    } else {
+        FitsImage::open(sequence.frame_path(path, reference, "fit")?)?
+    };
     let dimensions = (image.width(), image.height(), image.channels());
     let channel = if dimensions.2 == 1 { 0 } else { options.layer };
     let tag = char::from_digit(channel as u32, 10)
         .ok_or_else(|| invalid("invalid registration channel"))?;
-    let mut derived = sequence.regular_with_prefix(prefix, dimensions.2)?;
-    let output = path.with_file_name(format!("{}.seq", derived.name()));
-    if output.exists() {
+    let is_fitseq = sequence.kind() == Kind::FitsSequence;
+    let derived_name = format!("{prefix}{}", sequence.name());
+    let output = path.with_file_name(format!("{derived_name}.seq"));
+    let mut derived = if is_fitseq {
+        Sequence::for_fitseq(&derived_name, sequence.frames().len(), dimensions.2)?
+    } else {
+        sequence.regular_with_prefix(prefix, dimensions.2)?
+    };
+    if !is_fitseq && output.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "the registered sequence already exists",
@@ -378,13 +422,25 @@ pub(crate) fn global_star_resampled_sequence(
     drop(image);
     let mut written = Vec::new();
     let result = (|| {
+        let mut fitseq_writer = if is_fitseq {
+            let out_fit = path.with_file_name(format!("{derived_name}.fit"));
+            let w = crate::fitseq::FitSeqWriter::create(&out_fit)?;
+            written.push(out_fit);
+            Some(w)
+        } else {
+            None
+        };
         let mut rows = Vec::new();
         let mut keep = Vec::new();
         for (done, index) in selected.iter().copied().enumerate() {
             if done != 0 && !progress(done, total) {
                 return Err(cancelled());
             }
-            let frame = open(index)?;
+            let frame = if let Some(fs) = fitseq_in.as_mut() {
+                fs.read_frame(index)?
+            } else {
+                FitsImage::open(sequence.frame_path(path, index, "fit")?)?
+            };
             if (frame.width(), frame.height(), frame.channels()) != dimensions {
                 return Err(invalid(
                     "sequence frames must have equal image dimensions and channels",
@@ -417,11 +473,18 @@ pub(crate) fn global_star_resampled_sequence(
                 row[2] *= 2.0;
                 row[3] *= 2.0;
             }
-            let target = path.with_file_name(format!("{}.fit", derived.regular_stem(index)?));
-            aligned.save(&target, false)?;
-            written.push(target);
+            if let Some(writer) = fitseq_writer.as_mut() {
+                writer.write_frame(&aligned)?;
+            } else {
+                let target = path.with_file_name(format!("{}.fit", derived.regular_stem(index)?));
+                aligned.save(&target, false)?;
+                written.push(target);
+            }
             keep.push(index);
             rows.push(row);
+        }
+        if let Some(writer) = fitseq_writer {
+            writer.finish()?;
         }
         if !progress(total, total) {
             return Err(cancelled());
@@ -429,10 +492,14 @@ pub(crate) fn global_star_resampled_sequence(
         if keep.len() < 2 {
             return Err(invalid("not enough frames could be registered"));
         }
-        derived.retain_registered(&keep);
+        if is_fitseq {
+            derived = Sequence::for_fitseq(&derived_name, keep.len(), dimensions.2)?;
+        } else {
+            derived.retain_registered(&keep);
+        }
         derived.replace_registration_layer(tag, dimensions.2, &rows)?;
         derived.set_reference(Some(derived.registration_reference()))?;
-        derived.save(&output, false)?;
+        derived.save(&output, is_fitseq)?;
         Ok(AlignedSequence {
             path: output,
             accepted: keep.len(),
@@ -445,6 +512,20 @@ pub(crate) fn global_star_resampled_sequence(
         }
     }
     result
+}
+
+fn open_reg_frame(
+    path: &Path,
+    sequence: &Sequence,
+    index: usize,
+    ser: &mut Option<Ser<std::io::BufReader<std::fs::File>>>,
+    fitseq: &mut Option<crate::fitseq::FitSeq>,
+) -> io::Result<FitsImage> {
+    if let Some(fs) = fitseq {
+        fs.read_frame(index)
+    } else {
+        open_frame(path, sequence, index, ser)
+    }
 }
 
 fn scaled_shape(image: &FitsImage, factor: u32) -> io::Result<(u32, u32, usize)> {

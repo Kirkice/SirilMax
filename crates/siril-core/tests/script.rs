@@ -125,3 +125,114 @@ fn unknown_commands_and_newer_versions_fail_at_their_own_line() {
         assert!(error.contains(expected), "{error}");
     }
 }
+
+#[test]
+fn interactive_and_session_commands_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.fit"), byte_fits(&[10, 40])).unwrap();
+    fs::write(dir.path().join("b.fit"), byte_fits(&[25, 15])).unwrap();
+    fs::write(
+        dir.path().join("seq_.seq"),
+        "S 'seq_' 1 2 2 0 -1 3\nL 1\nI 1 1\nI 2 0\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("seq_1.fit"), byte_fits(&[10, 40])).unwrap();
+    fs::write(dir.path().join("seq_2.fit"), byte_fits(&[25, 15])).unwrap();
+
+    let mut session = Session::new(dir.path()).unwrap();
+    let script = "\
+setext fits
+setcpu 1
+setmem 0.5
+setref seq_ 2
+load a.fit
+addmax b.fit
+save max_out
+boxselect 1 0 1 1
+crop
+save cropped
+new 3 2 3
+save blank_rgb
+";
+    session.run(script.as_bytes(), |_| {}).unwrap();
+
+    let max_img = FitsImage::open(dir.path().join("max_out.fits")).unwrap();
+    assert_eq!(max_img.plane(0).unwrap(), &[25.0, 40.0]);
+    let cropped = FitsImage::open(dir.path().join("cropped.fits")).unwrap();
+    assert_eq!((cropped.width(), cropped.height()), (1, 1));
+    assert_eq!(cropped.plane(0).unwrap(), &[40.0]);
+    let blank = FitsImage::open(dir.path().join("blank_rgb.fits")).unwrap();
+    assert_eq!((blank.width(), blank.height(), blank.channels()), (3, 2, 3));
+    assert!(blank.plane(0).unwrap().iter().all(|&v| v == 0.0));
+
+    let seq = siril_core::sequence::Sequence::open(dir.path().join("seq_.seq")).unwrap();
+    assert_eq!(seq.reference(), Some(1));
+    assert!(seq.frames()[1].included());
+}
+
+fn u16_fits_2x2(pixels: &[u16; 4], offset: i32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (key, value) in [
+        ("SIMPLE", "T".into()),
+        ("BITPIX", "16".into()),
+        ("NAXIS", "2".into()),
+        ("NAXIS1", "2".into()),
+        ("NAXIS2", "2".into()),
+        ("BZERO", "32768".into()),
+        ("BSCALE", "1".into()),
+        ("OFFSET", offset.to_string()),
+    ] {
+        bytes.extend(format!("{:<80}", format!("{key:<8}= {value:>20}")).bytes());
+    }
+    bytes.extend(format!("{:<80}", "END").bytes());
+    bytes.resize(2880, b' ');
+    for &p in pixels {
+        let s = (p as i32 - 32768) as i16;
+        bytes.extend(s.to_be_bytes());
+    }
+    bytes.resize(5760, 0);
+    bytes
+}
+
+#[test]
+fn fitseq_ser_synthetic_bias_and_float_stack_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("img_01.fit"),
+        u16_fits_2x2(&[1000, 1200, 1400, 1600], 100),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("img_02.fit"),
+        u16_fits_2x2(&[1020, 1220, 1420, 1620], 100),
+    )
+    .unwrap();
+
+    let mut session = Session::new(dir.path()).unwrap();
+    // Test convert -fitseq, preprocess -bias==2*$OFFSET, and FITSEQ stacking.
+    let script = "\
+set32bits
+convert fseq -fitseq -out=fitseq_work
+cd fitseq_work
+preprocess fseq -bias==2*$OFFSET -prefix=pp_
+stack pp_fseq rej 3 3 -nonorm -out=out_fitseq
+cd ..
+convert sseq -ser -out=ser_work
+cd ser_work
+preprocess sseq -bias==200 -prefix=pp_
+stack pp_sseq rej 3 3 -nonorm -out=out_ser
+";
+    session.run(script.as_bytes(), |_| {}).unwrap();
+
+    let out_fitseq = FitsImage::open(dir.path().join("fitseq_work/out_fitseq.fit")).unwrap();
+    let out_ser = FitsImage::open(dir.path().join("ser_work/out_ser.fit")).unwrap();
+    assert_eq!(out_fitseq.bitpix(), -32);
+    assert_eq!(out_ser.bitpix(), -32);
+    // Expected mean of (1000-200) and (1020-200) = 810, scaled by INV_USHRT_MAX_SINGLE in float mode.
+    let p_f = out_fitseq.plane(0).unwrap();
+    let p_s = out_ser.plane(0).unwrap();
+    for (a, b) in p_f.iter().zip(p_s.iter()) {
+        assert!((a - b).abs() < 1e-6, "fitseq={a} ser={b}");
+    }
+    assert!((p_f[0] - 810.0 / 65535.0).abs() < 1e-5);
+}

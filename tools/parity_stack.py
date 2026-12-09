@@ -164,7 +164,23 @@ PIXEL_COMMANDS = {
     "offset": "offset -12001.9", "clip": "offset 65535",
     "nozero": "nozero 53", "fill": "fill 216",
     "region": "fill 147 1 0 2 2",
+    "fill2": "fill2 120 0 0 1 2",
+    "neg": "neg",
+    "log": "log",
+    "asinh": "asinh 10.5",
+    "mtf": "mtf 0.1 0.25 0.9",
+    "threshlo": "threshlo 95",
+    "threshhi": "threshhi 150",
+    "thresh": "thresh 95 150",
+    "fmul": "fmul 1.25",
+    "iadd": "iadd other.fit",
+    "isub": "isub other.fit",
+    "imul": "imul other.fit",
+    "idiv": "idiv other.fit",
+    "fdiv": "fdiv other.fit 0.5",
 }
+
+PIXEL_SPLIT_COMMANDS = ("split_r", "split_g", "split_b")
 
 
 DENOISE_COMMANDS = {
@@ -208,9 +224,33 @@ def pixel_fixture(path, bitpix, rgb):
     if bitpix == -32:
         raw[BLOCK + 4:BLOCK + 8] = struct.pack(">f", -0.25)
     source.write_bytes(raw)
+    # Build a second same-shape operand image with varied non-zero and zero pixels.
+    cards = [("SIMPLE", "T"), ("BITPIX", str(bitpix)), ("NAXIS", "3" if rgb else "2"),
+             ("NAXIS1", "3"), ("NAXIS2", "3")]
+    if rgb:
+        cards.append(("NAXIS3", "3"))
+    cards.extend([("OBJECT", "'Operand field'"), ("EXPTIME", "6"), ("PROGRAM", "'Siril'")])
+    values = [0 if i == 4 else (40 + (i * 19) % 180) for i in range(27 if rgb else 9)]
+    if bitpix == 8:
+        pixels = bytes(values)
+    elif bitpix == 16:
+        cards.extend([("BSCALE", "1"), ("BZERO", "32768")])
+        pixels = struct.pack(f">{len(values)}h", *(v * 211 - 32768 for v in values))
+    else:
+        pixels = struct.pack(f">{len(values)}f", *(v / 256 for v in values))
+    write_fit(path / "other.fit", cards, pixels)
     lines = ["requires 0.99.11", "set32bits"]
     for name, command in PIXEL_COMMANDS.items():
         lines.extend(["load source.fit", command, f"save {name}.fit"])
+    if bitpix == 16 and rgb:
+        lines.extend(["set16bits", "load source.fit", "iadd other.fit", "save iadd16.fit",
+                      "load source.fit", "isub other.fit", "save isub16.fit",
+                      "load source.fit", "imul other.fit", "save imul16.fit",
+                      "load source.fit", "idiv other.fit", "save idiv16.fit",
+                      "load source.fit", "fdiv other.fit 0.5", "save fdiv16.fit",
+                      "set32bits"])
+    if rgb:
+        lines.extend(["load source.fit", "split split_r split_g split_b"])
     (path / "stack.ssf").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -222,7 +262,11 @@ def error_fixture(path, name):
 
 
 REGISTRATION_METHODS = {
-    "norot": "-norot", "shift": "-transf=shift", "affine": "-transf=affine", "homography": "",
+    "norot": "-norot",
+    "norot-drizzle": "-norot -drizzle",
+    "shift": "-transf=shift",
+    "affine": "-transf=affine",
+    "homography": "",
 }
 SHIFT_TOLERANCE_PX = 0.025
 
@@ -239,7 +283,7 @@ def registration_fixture(path, method):
             for i, (cx, cy) in enumerate(points):
                 cx, cy = cx * 7, cy * 5
                 if frame == 2:
-                    if method in ("norot", "shift"):
+                    if method in ("norot", "norot-drizzle", "shift"):
                         cx, cy = cx + 5.35, cy - 2.6
                     else:
                         z = 1 + 0.000018 * cx - 0.000012 * cy if method == "homography" else 1
@@ -254,15 +298,176 @@ def registration_fixture(path, method):
         write_fit(path / f"field_{frame:04}.fit", cards,
                   struct.pack(f">{len(pixels)}h", *(p - 32768 for p in pixels)))
     (path / "field_.seq").write_text("S 'field_' 1 3 3 4 0 3\nL 1\nI 1 1\nI 2 1\nI 3 1\n", encoding="utf-8")
-    stack_input = "field_ sum -filter-included" if method == "norot" else "r_field_ sum"
+    is_norot = method in ("norot", "norot-drizzle")
+    stack_input = "field_ sum -filter-included" if is_norot else "r_field_ sum"
     script = (f"requires 0.99.11\nset32bits\nregister field_ -minpairs=8 {REGISTRATION_METHODS[method]}\n"
               f"stack {stack_input} -out=integration.fit\n")
     (path / "stack.ssf").write_text(script, encoding="utf-8")
 
 
 def registration_cases(method):
-    descriptor = "field_.seq" if method == "norot" else "r_field_.seq"
-    return [descriptor, "selection", "integration"] + ([] if method == "norot" else ["r_field_0001", "r_field_0002"])
+    is_norot = method in ("norot", "norot-drizzle")
+    descriptor = "field_.seq" if is_norot else "r_field_.seq"
+    return [descriptor, "selection", "integration"] + ([] if is_norot else ["r_field_0001", "r_field_0002"])
+
+
+def pipeline_container_fixture(path, kind):
+    # Reuse the camera-sized star field so global registration runs on FITSEQ and SER containers.
+    registration_fixture(path, "norot")
+    if kind == "fitseq":
+        script = (
+            "requires 0.99.11\nset32bits\n"
+            "convert seq -fitseq -out=work\n"
+            "cd work\n"
+            "preprocess seq -bias==100 -prefix=pp_\n"
+            "register pp_seq -minpairs=8 -norot -drizzle\n"
+            "stack pp_seq rej 3 3 -norm=addscale -out=../integration.fit\n"
+        )
+    elif kind == "ser":
+        script = (
+            "requires 0.99.11\nset32bits\n"
+            "convert seq -ser -out=work\n"
+            "cd work\n"
+            "preprocess seq -bias==100 -prefix=pp_\n"
+            "register pp_seq -minpairs=8 -norot\n"
+            "stack pp_seq rej 3 3 -norm=addscale -out=../integration.fit\n"
+        )
+    elif kind == "pp-fitseq":
+        script = (
+            "requires 0.99.11\nset32bits\n"
+            "preprocess field_ -bias==100 -prefix=pp_ -fitseq\n"
+            "register pp_field -minpairs=8 -norot\n"
+            "stack pp_field rej 3 3 -norm=addscale -out=integration.fit\n"
+        )
+    else:
+        raise ValueError(f"unknown pipeline container kind: {kind}")
+    (path / "stack.ssf").write_text(script, encoding="utf-8")
+
+
+def dark_opt_fixture(path):
+    width, height = 520, 520
+    npix = width * height
+    cards = [("SIMPLE", "T"), ("BITPIX", "16"), ("NAXIS", "2"), ("NAXIS1", str(width)),
+             ("NAXIS2", str(height)), ("BSCALE", "1"), ("BZERO", "32768"), ("OFFSET", "100")]
+    dark = [100 + ((x * 19 + y * 31) % 73) + (800 if (x % 37 == 5 and y % 41 == 7) else 0)
+            for y in range(height) for x in range(width)]
+    write_fit(path / "master_dark.fit", cards, struct.pack(f">{npix}h", *(p - 32768 for p in dark)))
+    for i in range(1, 3):
+        light = [1000 + int(1.35 * (d - 100)) + ((x * 5 + y * 11 + i * 17) % 29)
+                 for idx, d in enumerate(dark) for x, y in [(idx % width, idx // width)]]
+        write_fit(path / f"l_{i:04}.fit", cards, struct.pack(f">{npix}h", *(p - 32768 for p in light)))
+    (path / "l_.seq").write_text("S 'l_' 1 2 2 4 0 3\nL 1\nI 1 1\nI 2 1\n", encoding="utf-8")
+    (path / "stack.ssf").write_text(
+        "requires 0.99.11\nset32bits\n"
+        "preprocess l_ -dark=master_dark -opt -prefix=opt_\n"
+        "load l_0001.fit\n"
+        'preprocess l_ "-bias==2*$OFFSET" -prefix=sb_\n',
+        encoding="utf-8",
+    )
+
+
+def nonnorm_float_stack_fixture(path):
+    width, height = 24, 20
+    cards = [("SIMPLE", "T"), ("BITPIX", "-32"), ("NAXIS", "2"), ("NAXIS1", str(width)), ("NAXIS2", str(height))]
+    for i in range(1, 4):
+        vals = [100.0 + i * 25.0 + (x * 3 + y * 5) for y in range(height) for x in range(width)]
+        write_fit(path / f"nf_{i:04}.fit", cards, struct.pack(f">{len(vals)}f", *vals))
+    (path / "nf_.seq").write_text("S 'nf_' 1 3 3 4 0 3\nL 1\nI 1 1\nI 2 1\nI 3 1\n", encoding="utf-8")
+    (path / "stack.ssf").write_text(
+        "requires 0.99.11\nset32bits\n"
+        "stack nf_ rej 3 3 -nonorm -out=integration.fit\n",
+        encoding="utf-8",
+    )
+
+
+DEMOSAIC_ALGOS = {"bilinear": 0, "vng": 1, "ahd": 2, "dcb": 4, "hphd": 5, "igv": 6, "lmmse": 7, "rcd": 8}
+
+
+def demosaic_fixture(path, algo, floating, layout="rggb"):
+    width, height = (208, 204) if layout == "tiles" else (48, 48)
+    bits = "-32" if floating else "16"
+    cards = [("SIMPLE", "T"), ("BITPIX", bits), ("NAXIS", "2"),
+             ("NAXIS1", str(width)), ("NAXIS2", str(height)),
+             ("BAYERPAT", "'RGGB'"), ("ROWORDER", "'TOP-DOWN'"), ("PROGRAM", "'Siril'"),
+             ("OBJECT", "'Synthetic Bayer field'"), ("EXPTIME", "60")]
+    values = [2500 + 145 * x + 98 * y + 850 * (x >= 23) + (x * 79 + y * 133 + x * y * 13) % 2000
+              + 500 * (x % 2) + 250 * (y % 2) for y in range(height) for x in range(width)]
+    if floating:
+        pixels = struct.pack(f">{len(values)}f", *(v / 65535 for v in values))
+    else:
+        cards += [("BZERO", "32768"), ("BSCALE", "1")]
+        pixels = struct.pack(f">{len(values)}h", *(v - 32768 for v in values))
+    # BGGR + X offset yields GBRG, and bottom-up on an even-height image
+    # swaps the rows again. The result (RGGB) must override the FITS pattern.
+    settings = "use_bayer_header = true; roworder_top_down = true;"
+    if layout == "manual":
+        cards[cards.index(("BAYERPAT", "'RGGB'"))] = ("BAYERPAT", "'BGGR'")
+        settings = ("use_bayer_header = false; roworder_top_down = false; "
+                    "bayer_pattern = 1; x_bayer_offset = 1; y_bayer_offset = 0;")
+    write_fit(path / "light_0001.fit", cards, pixels)
+    (path / "light_.seq").write_text("S 'light_' 1 1 1 4 0 3\nL 1\nI 1 1\n", encoding="utf-8")
+    (path / "fixture.conf").write_text(
+        'misc-settings: { extension = ".fit"; };\n'
+        f'debayer-settings: {{ {settings} debayer_algo = {DEMOSAIC_ALGOS[algo]}; }};\n',
+        encoding="utf-8")
+    depth = "set32bits" if floating else "set16bits"
+    (path / "stack.ssf").write_text(
+        f"requires 0.99.11\nsetcpu 1\n{depth}\nconvert rgb -debayer\n"
+        "preprocess light_ -debayer\n", encoding="utf-8")
+
+
+def xtrans_demosaic_fixture(path, variant):
+    width, height, floating, pattern, bottom_up = {
+        "top-uint16": (48, 48, False, "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG", False),
+        "bottom-float32": (80, 81, True, "RBGBRGGGRGGBGGBGGRBRGRBGGGBGGRGGRGGB", True),
+        "tiles-uint16": (219, 214, False, "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG", False),
+    }[variant]
+    depth = "set32bits" if floating else "set16bits"
+    bits = "-32" if floating else "16"
+    order = "BOTTOM-UP" if bottom_up else "TOP-DOWN"
+    cards = [("SIMPLE", "T"), ("BITPIX", bits), ("NAXIS", "2"),
+             ("NAXIS1", str(width)), ("NAXIS2", str(height)),
+             ("BAYERPAT", f"'{pattern}'"), ("ROWORDER", f"'{order}'"), ("PROGRAM", "'Siril'")]
+    signal = {"R": 8000, "G": 6000, "B": 4000}
+    rows = range(height - 1, -1, -1) if bottom_up else range(height)
+    values = [signal[pattern[y % 6 * 6 + x % 6]] + (x * 123 + y * 217 + x * y * 13) % 2000
+              + 100 * (x % 31 > 15) for y in rows for x in range(width)]
+    if floating:
+        pixels = struct.pack(f">{len(values)}f", *(v / 65535 for v in values))
+    else:
+        cards += [("BZERO", "32768"), ("BSCALE", "1")]
+        pixels = struct.pack(f">{len(values)}h", *(v - 32768 for v in values))
+    write_fit(path / "light_0001.fit", cards, pixels)
+    (path / "light_.seq").write_text("S 'light_' 1 1 1 4 0 3\nL 1\nI 1 1\n", encoding="utf-8")
+    (path / "fixture.conf").write_text(
+        'misc-settings: { extension = ".fit"; };\n'
+        'debayer-settings: { use_bayer_header = true; roworder_top_down = true; debayer_algo = 8; };\n',
+        encoding="utf-8")
+    (path / "stack.ssf").write_text(
+        f"requires 0.99.11\nsetcpu 1\n{depth}\nconvert rgb -debayer\n"
+        "preprocess light_ -debayer\n", encoding="utf-8")
+
+
+def fix_xtrans_fixture(path):
+    width, height = 48, 48
+    pattern = "GGRGGBGGBGGRBRGRBGGGBGGRGGRGGBRBGBRG"
+    cards = [("SIMPLE", "T"), ("BITPIX", "-32"), ("NAXIS", "2"),
+             ("NAXIS1", str(width)), ("NAXIS2", str(height)),
+             ("BAYERPAT", f"'{pattern}'"), ("ROWORDER", "'TOP-DOWN'"), ("PROGRAM", "'Siril'")]
+    af_pattern = "G0-G0-G3-G3---G--GG1-G1-G0-G0---G--GG2-G2-G1-G1---G--GG3-G3-G2-G2---G--G"
+    field = [0.035 + (x * 79 + y * 133) % 101 / 65535
+             + 0.017 * (6 <= x <= 41 and 6 <= y <= 41 and af_pattern[y % 12 * 6 + x % 6] == '0')
+             for y in range(height) for x in range(width)]
+    write_fit(path / "dark.fit", cards, struct.pack(f">{len(field)}f", *field))
+    write_fit(path / "light_0001.fit", cards, struct.pack(f">{len(field)}f", *(v + 0.25 for v in field)))
+    (path / "light_.seq").write_text("S 'light_' 1 1 1 4 0 3\nL 1\nI 1 1\n", encoding="utf-8")
+    (path / "fixture.conf").write_text(
+        'misc-settings: { extension = ".fit"; };\n'
+        'prepro-settings: { xtrans_af = [6, 6, 35, 35]; xtrans_sample = [6, 6, 35, 35]; };\n',
+        encoding="utf-8")
+    (path / "stack.ssf").write_text(
+        "requires 0.99.11\nsetcpu 1\nset32bits\nload dark.fit\nfix_xtrans\nsave corrected.fit\n"
+        "preprocess light_ -dark=dark -fix_xtrans\n", encoding="utf-8")
 
 
 def read_registration(path):
@@ -444,9 +649,21 @@ def suites_for(suite):
                                      (False, True, False), (True, True, False)):
             label = ("uint8" if byte else "float32" if floating else "uint16") + ("-rgb-shifted" if rgb else "")
             yield label, fixture, (floating, rgb, byte), methods(floating)
+        yield "stack-nonnorm-float32", nonnorm_float_stack_fixture, (), ["integration"]
     if suite in ("calibration", "all"):
         for label, floating in (("calibration-uint16", False), ("calibration-float32", True)):
             yield label, calibration_fixture, (floating,), CALIBRATION_PRODUCTS
+        yield "calibration-dark-opt-synth", dark_opt_fixture, (), ["opt_l_0001", "opt_l_0002", "sb_l_0001", "sb_l_0002"]
+    if suite in ("demosaic", "all"):
+        for algo in DEMOSAIC_ALGOS:
+            for floating in (False, True):
+                depth = "float32" if floating else "uint16"
+                yield f"demosaic-{algo}-{depth}", demosaic_fixture, (algo, floating), ["rgb_00001", "pp_light_0001"]
+        yield "demosaic-dcb-tiles", demosaic_fixture, ("dcb", False, "tiles"), ["rgb_00001", "pp_light_0001"]
+        yield "demosaic-rcd-manual", demosaic_fixture, ("rcd", False, "manual"), ["rgb_00001", "pp_light_0001"]
+        yield "demosaic-xtrans-af-float32", fix_xtrans_fixture, (), ["corrected", "pp_light_0001"]
+        for variant in ("top-uint16", "bottom-float32", "tiles-uint16"):
+            yield f"demosaic-xtrans-{variant}", xtrans_demosaic_fixture, (variant,), ["rgb_00001", "pp_light_0001"]
     if suite in ("dark", "all"):
         for variant in extra.DARK_FIXTURES:
             yield f"dark-{variant}", extra.dark_fixture, (variant, write_fit), ["pp_darklight_0001", "pp_darklight_0002"]
@@ -463,10 +680,17 @@ def suites_for(suite):
             yield "denoise-" + label, denoise_fixture, (bitpix, rgb), names
     if suite in ("pixel", "all"):
         for label, bitpix, rgb in (("uint8", 8, False), ("uint16-rgb", 16, True), ("float32", -32, False)):
-            yield "pixel-" + label, pixel_fixture, (bitpix, rgb), PIXEL_COMMANDS
+            cases = list(PIXEL_COMMANDS)
+            if bitpix == 16 and rgb:
+                cases.extend(["iadd16", "isub16", "imul16", "idiv16", "fdiv16"])
+            if rgb:
+                cases.extend(PIXEL_SPLIT_COMMANDS)
+            yield "pixel-" + label, pixel_fixture, (bitpix, rgb), cases
     if suite in ("registration", "all"):
         for method in REGISTRATION_METHODS:
             yield f"registration-{method}", registration_fixture, (method,), registration_cases(method)
+        for kind in ("fitseq", "ser", "pp-fitseq"):
+            yield f"pipeline-{kind}", pipeline_container_fixture, (kind,), ["integration"]
     if suite in ("camera", "all"):
         for name in extra.CAMERA_SAMPLES:
             yield f"camera-{name.rsplit('.', 1)[1]}", extra.camera_fixture, (name,), [
@@ -498,7 +722,13 @@ def run(exe, directory, cases, reference=False, prefix=None, expected_error=None
     where = wsl_path(prefix, directory) if prefix else str(directory)
     sep = "/" if prefix else os.sep
     args, env = isolated_invocation(exe, directory, prefix)
-    if reference:
+    if (directory / "fixture.conf").is_file():
+        args += ["-i", where + sep + "fixture.conf"]
+        env["OMP_NUM_THREADS"] = "1"
+        if prefix:
+            # WSL does not automatically pass arbitrary Windows variables through.
+            args.insert(len(prefix) + 1, "OMP_NUM_THREADS=1")
+    elif reference:
         # An absent config triggers Siril's fallback to the user's settings.
         (directory / "reference.conf").write_text("// Use upstream defaults.\n", encoding="utf-8")
         args += ["-i", where + sep + "reference.conf"]
@@ -581,6 +811,25 @@ def compare(reference, candidate):
     return {"pass": not failed and not metadata, "different_pixels": failed,
             "max_abs_error": maximum if math.isfinite(maximum) else None,
             "pixel_tolerance": tol, "metadata_differences": metadata}
+
+
+def xtrans_fringe_diagnostic(reference, candidate):
+    """Localize discrepancies; the verdict still uses every sample."""
+    if reference[0] != candidate[0]:
+        return None
+    (width, height, _), bitpix = reference[0]
+    tol = 0 if bitpix > 0 else 1e-7
+    histogram = {}
+    for i, (a, b) in enumerate(zip(reference[2], candidate[2])):
+        if not (math.isfinite(a) and math.isfinite(b)):
+            different = not (a == b or (math.isnan(a) and math.isnan(b)))
+        else:
+            different = abs(a - b) > tol
+        if different:
+            y, x = divmod(i % (width * height), width)
+            fringe = min(x, width - 1 - x, y, height - 1 - y)
+            histogram[fringe] = histogram.get(fringe, 0) + 1
+    return dict(sorted(histogram.items()))
 
 
 def shipped_runtime(run_result, failure, expected_outputs):
@@ -735,7 +984,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "dark", "geometry", "pixel", "denoise", "registration", "formats", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "dark", "geometry", "pixel", "denoise", "registration", "formats", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -869,6 +1118,15 @@ def main():
                                     reference_image = read_fit(ref_file, data)
                                     candidate_image = read_fit(new / (name + ".fit"))
                                     result = compare(reference_image, candidate_image)
+                                    if generate is xtrans_demosaic_fixture:
+                                        result["differences_by_border_distance"] = xtrans_fringe_diagnostic(
+                                            reference_image, candidate_image)
+                                    if generate in (demosaic_fixture, fix_xtrans_fixture, xtrans_demosaic_fixture):
+                                        for key in ("BAYERPAT", "XBAYROFF", "YBAYROFF", "ROWORDER"):
+                                            a, b = reference_image[1].get(key), candidate_image[1].get(key)
+                                            if a != b:
+                                                result["metadata_differences"][key] = [a, b]
+                                        result["pass"] &= not result["metadata_differences"]
                                     if generate is extra.pic_fixture and result["pass"]:
                                         for key in ("XBINNING", "YBINNING", "DATE-OBS", "ROWORDER"):
                                             a, b = reference_image[1].get(key), candidate_image[1].get(key)

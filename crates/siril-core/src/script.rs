@@ -7,7 +7,7 @@ use crate::{
     calibration::{
         Calibration, FlatNormalization, Masters, PreprocessOptions, preprocess_sequence,
     },
-    fits::FitsImage,
+    fits::{FitsImage, ImageOp},
     frame_filter::{Filters, Limit, Metric},
     normalization::Normalization,
     registration::{self, StarOptions, Transform},
@@ -26,6 +26,13 @@ const BASELINE: [u32; 3] = [0, 99, 11];
 pub struct SessionOptions {
     pub force_16bit: bool,
     pub check_requires: bool,
+    pub debayer_algo: u32,
+    pub bayer_pattern: u32,
+    pub use_bayer_header: bool,
+    pub roworder_top_down: bool,
+    pub bayer_offset: [i32; 2],
+    pub xtrans_af: Option<(usize, usize, usize, usize)>,
+    pub xtrans_sample: Option<(usize, usize, usize, usize)>,
 }
 
 impl Default for SessionOptions {
@@ -33,6 +40,13 @@ impl Default for SessionOptions {
         Self {
             force_16bit: false,
             check_requires: true,
+            debayer_algo: 8, // BAYER_RCD
+            bayer_pattern: 0, // BAYER_FILTER_RGGB
+            use_bayer_header: true,
+            roworder_top_down: true,
+            bayer_offset: [0; 2],
+            xtrans_af: None,
+            xtrans_sample: None,
         }
     }
 }
@@ -42,8 +56,19 @@ impl Default for SessionOptions {
 pub struct Session {
     directory: PathBuf,
     image: Option<FitsImage>,
+    selection: Option<[u32; 4]>,
     force_16bit: bool,
     check_requires: bool,
+    debayer_algo: u32,
+    bayer_pattern: u32,
+    use_bayer_header: bool,
+    roworder_top_down: bool,
+    bayer_offset: [i32; 2],
+    xtrans_af: Option<(usize, usize, usize, usize)>,
+    xtrans_sample: Option<(usize, usize, usize, usize)>,
+    fits_ext: String,
+    max_threads: usize,
+    memory_ratio: f64,
 }
 
 impl Session {
@@ -68,8 +93,21 @@ impl Session {
         Ok(Self {
             directory,
             image: None,
+            selection: None,
             force_16bit: options.force_16bit,
             check_requires: options.check_requires,
+            debayer_algo: options.debayer_algo,
+            bayer_pattern: options.bayer_pattern,
+            use_bayer_header: options.use_bayer_header,
+            roworder_top_down: options.roworder_top_down,
+            bayer_offset: options.bayer_offset,
+            xtrans_af: options.xtrans_af,
+            xtrans_sample: options.xtrans_sample,
+            fits_ext: ".fit".to_string(),
+            max_threads: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+            memory_ratio: 0.9,
         })
     }
 
@@ -78,6 +116,16 @@ impl Session {
     }
     pub fn take_image(&mut self) -> Option<FitsImage> {
         self.image.take()
+    }
+
+    fn debayer_config(&self) -> crate::demosaicing::DebayerConfig {
+        crate::demosaicing::DebayerConfig {
+            algo: crate::demosaicing::DebayerAlgo::from_u32(self.debayer_algo),
+            pattern: self.bayer_pattern,
+            use_bayer_header: self.use_bayer_header,
+            roworder_top_down: self.roworder_top_down,
+            bayer_offset: self.bayer_offset,
+        }
     }
 
     pub fn run(&mut self, input: impl BufRead, mut log: impl FnMut(&str)) -> io::Result<()> {
@@ -184,16 +232,71 @@ impl Session {
                     ));
                 }
                 self.image = Some(crate::image_io::open(path)?);
+                self.selection = None;
             }
             ("save", [path]) => {
                 let image = self
                     .image
                     .as_ref()
                     .ok_or_else(|| invalid("no image is loaded"))?;
-                image.save_processed_image(output_fits(self.directory.join(path))?, true)?;
+                image.save_processed_image(
+                    output_fits_with_ext(self.directory.join(path), &self.fits_ext)?,
+                    true,
+                )?;
+            }
+            ("setext", [ext]) => {
+                let lower = ext.to_ascii_lowercase();
+                if !matches!(lower.as_str(), "fit" | "fts" | "fits") {
+                    log(&format!("FITS extension unknown: {ext}"));
+                }
+                self.fits_ext = format!(".{lower}");
+            }
+            ("setcpu", [count]) => {
+                let proc_in = count.parse::<usize>().unwrap_or(0);
+                let proc_max = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1);
+                if proc_in < 1 || proc_in > proc_max {
+                    return Err(invalid(format!(
+                        "Number of logical processors MUST be greater than 0 and lower or equal to {proc_max}."
+                    )));
+                }
+                self.max_threads = proc_in;
+                log(&format!("Using now {proc_in} logical processor(s)"));
+            }
+            ("setmem", [ratio]) => {
+                let ratio = ratio.parse::<f64>().unwrap_or(0.0);
+                if !(0.05..=4.0).contains(&ratio) {
+                    return Err(invalid(
+                        "The accepted range for the ratio of memory used for stacking is [0.05, 4], with values below the available memory recommended",
+                    ));
+                }
+                if ratio > 1.0 {
+                    log(&format!(
+                        "Setting the ratio of memory used for stacking above 1 will require the use of on-disk memory, which can be very slow and is unrecommended ({ratio} requested)"
+                    ));
+                }
+                self.memory_ratio = ratio;
+                log(&format!("Usable memory for stacking changed to {ratio}"));
+            }
+            ("setref", [sequence, image_number]) => {
+                let path = input_sequence(self.directory.join(sequence));
+                let mut seq = Sequence::open(&path)?;
+                let n = image_number.parse::<i64>().unwrap_or(0) - 1;
+                if n < 0 || n >= seq.frames().len() as i64 {
+                    return Err(invalid(format!(
+                        "The reference image must be set between 1 and {}",
+                        seq.frames().len()
+                    )));
+                }
+                let idx = n as usize;
+                seq.set_reference(Some(idx))?;
+                seq.set_included(idx, true)?;
+                seq.save(&path, true)?;
             }
             ("close", []) => {
                 self.image = None;
+                self.selection = None;
             }
             ("set16bits" | "set32bits", []) => {
                 self.force_16bit = command == "set16bits";
@@ -212,17 +315,181 @@ impl Session {
                 }
             }
             ("crop", args) => {
+                let selection = self.selection;
                 let image = self.geometry_image()?;
-                let [x, y, w, h] = args else {
-                    return Err(invalid(
-                        "Crop: select a region or provide x, y, width, height",
-                    ));
+                let [x, y, w, h] = match args {
+                    [] => selection.ok_or_else(|| {
+                        invalid("Crop: select a region or provide x, y, width, height")
+                    })?,
+                    [x, y, w, h] => {
+                        let parse = |s: &str| {
+                            s.parse::<u32>()
+                                .map_err(|_| invalid("invalid crop coordinates or size"))
+                        };
+                        [parse(x)?, parse(y)?, parse(w)?, parse(h)?]
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "Crop: select a region or provide x, y, width, height",
+                        ));
+                    }
                 };
-                let parse = |s: &str| {
-                    s.parse::<u32>()
-                        .map_err(|_| invalid("invalid crop coordinates or size"))
+                image.crop_top_left(x, y, w, h)?;
+                self.selection = None;
+            }
+            ("boxselect", args) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid("Load an image or a sequence first, aborting"))?;
+                if let Some([x, y, w, h]) = self.selection {
+                    if !args.is_empty() {
+                        return Err(invalid("A selection is already made, aborting"));
+                    }
+                    log(&format!("Current selection [x, y, w, h]: {x} {y} {w} {h}"));
+                } else {
+                    let [x, y, w, h] = args else {
+                        return Err(invalid("Please specify x, y, w and h, aborting"));
+                    };
+                    let parse_i = |s: &str| {
+                        s.parse::<i64>()
+                            .map_err(|_| invalid("Selection: invalid parameters."))
+                    };
+                    let (xi, yi, wi, hi) = (parse_i(x)?, parse_i(y)?, parse_i(w)?, parse_i(h)?);
+                    if xi < 0 || yi < 0 {
+                        return Err(invalid("Selection: x and y must be positive values."));
+                    }
+                    if wi <= 0 || hi <= 0 {
+                        return Err(invalid(
+                            "Selection: width and height must be greater than 0.",
+                        ));
+                    }
+                    let (xu, yu, wu, hu) = (xi as u32, yi as u32, wi as u32, hi as u32);
+                    if xu.saturating_add(wu) > image.width()
+                        || yu.saturating_add(hu) > image.height()
+                    {
+                        return Err(invalid(format!(
+                            "Crop: width and height, respectively, must be less than {} and {}.",
+                            image.width(),
+                            image.height()
+                        )));
+                    }
+                    self.selection = Some([xu, yu, wu, hu]);
+                }
+            }
+            ("neg", []) => {
+                self.geometry_image()?.negative()?;
+            }
+            ("fix_xtrans", []) => {
+                let af = self.xtrans_af;
+                let sam = self.xtrans_sample;
+                let img = self.geometry_image()?;
+                crate::cfa::fix_xtrans_ac(img, af, sam)?;
+            }
+            ("log", []) => {
+                self.geometry_image()?.log_lut()?;
+            }
+            ("asinh", [beta, ..]) => {
+                let beta = beta.parse::<f64>().unwrap_or(0.0);
+                self.geometry_image()?.asinh_stretch(beta, 0.0, false)?;
+            }
+            ("mtf", [lo, mid, hi, ..]) => {
+                let lo = lo.parse::<f32>().unwrap_or(0.0);
+                let mid = mid.parse::<f32>().unwrap_or(0.0);
+                let hi = hi.parse::<f32>().unwrap_or(0.0);
+                self.geometry_image()?.mtf_stretch(lo, mid, hi)?;
+            }
+            ("threshlo", [lo]) => {
+                let lo = lo
+                    .parse::<i64>()
+                    .map_err(|_| invalid("invalid threshold value"))?;
+                self.geometry_image()?.thresh_lo(lo)?;
+            }
+            ("threshhi", [hi]) => {
+                let hi = hi
+                    .parse::<i64>()
+                    .map_err(|_| invalid("invalid threshold value"))?;
+                self.geometry_image()?.thresh_hi(hi)?;
+            }
+            ("thresh", [lo, hi]) => {
+                let lo = lo
+                    .parse::<i64>()
+                    .map_err(|_| invalid("invalid threshold value"))?;
+                let hi = hi
+                    .parse::<i64>()
+                    .map_err(|_| invalid("invalid threshold value"))?;
+                self.geometry_image()?.thresh(lo, hi)?;
+            }
+            ("fmul", [coeff]) => {
+                let coeff = coeff.parse::<f32>().unwrap_or(0.0);
+                self.geometry_image()?.scalar_mul(coeff)?;
+            }
+            ("fdiv", [path, norm]) => {
+                let norm = norm.parse::<f32>().unwrap_or(0.0);
+                let other = FitsImage::open(input_fits(self.directory.join(path)))?;
+                let allow_32 = !self.force_16bit;
+                self.geometry_image()?
+                    .image_op(&other, ImageOp::Div, norm, allow_32)?;
+            }
+            ("iadd" | "isub" | "imul" | "idiv", [path]) => {
+                let other = FitsImage::open(input_fits(self.directory.join(path)))?;
+                let op = match command {
+                    "iadd" => ImageOp::Add,
+                    "isub" => ImageOp::Sub,
+                    "imul" => ImageOp::Mul,
+                    _ => ImageOp::Div,
                 };
-                image.crop_top_left(parse(x)?, parse(y)?, parse(w)?, parse(h)?)?;
+                let allow_32 = !self.force_16bit;
+                self.geometry_image()?.image_op(&other, op, 1.0, allow_32)?;
+            }
+            ("addmax", [path]) => {
+                let other = FitsImage::open(input_fits(self.directory.join(path)))?;
+                self.geometry_image()?.add_max(&other)?;
+            }
+            ("fill2", [level, region @ ..]) => {
+                let level = level
+                    .parse::<i32>()
+                    .map_err(|_| invalid("Wrong parameters."))?;
+                let selection = self.selection;
+                let area = match region {
+                    [] => selection.ok_or_else(|| {
+                        invalid("Fill2: select a region or provide x, y, width, height")
+                    })?,
+                    [x, y, w, h] => {
+                        let parse =
+                            |s: &str| s.parse::<u32>().map_err(|_| invalid("Wrong parameters."));
+                        [parse(x)?, parse(y)?, parse(w)?, parse(h)?]
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "Fill2: select a region or provide x, y, width, height",
+                        ));
+                    }
+                };
+                self.geometry_image()?
+                    .fill_symmetric(i64::from(level), area)?;
+            }
+            ("split", [r, g, b]) => {
+                let [ir, ig, ib] = self.geometry_image()?.split_rgb()?;
+                for (name, img) in [(r, ir), (g, ig), (b, ib)] {
+                    img.save_processed_image(
+                        output_fits_with_ext(self.directory.join(name), &self.fits_ext)?,
+                        true,
+                    )?;
+                }
+            }
+            ("new", [w, h, channels]) => {
+                let w = w
+                    .parse::<f64>()
+                    .map_err(|_| invalid("invalid width"))? as u32;
+                let h = h
+                    .parse::<f64>()
+                    .map_err(|_| invalid("invalid height"))? as u32;
+                let channels = channels
+                    .parse::<usize>()
+                    .map_err(|_| invalid("invalid number of layers"))?;
+                self.image = Some(FitsImage::new_float(w, h, channels)?);
+                self.selection = None;
             }
             ("fmedian", [kernel, amount, ..]) => {
                 let image = self.geometry_image()?;
@@ -263,8 +530,9 @@ impl Session {
                 let level = level
                     .parse::<i32>()
                     .map_err(|_| invalid("Wrong parameters."))?;
+                let selection = self.selection;
                 let area = match region {
-                    [] => None,
+                    [] => selection,
                     [x, y, w, h] => {
                         let parse =
                             |s: &str| s.parse::<u32>().map_err(|_| invalid("Wrong parameters."));
@@ -280,6 +548,8 @@ impl Session {
             ("convert", [base, args @ ..]) => {
                 let mut out = self.directory.clone();
                 let mut start = 1;
+                let mut debayer = false;
+                let mut format = crate::conversion::OutputFormat::Regular;
                 for arg in args {
                     if let Some(path) = arg.strip_prefix("-out=").filter(|path| !path.is_empty()) {
                         out = self.directory.join(path);
@@ -289,13 +559,27 @@ impl Session {
                             .ok()
                             .filter(|n| (1..65535).contains(n))
                             .unwrap_or(1);
+                    } else if arg == "-debayer" {
+                        debayer = true;
+                    } else if arg == "-fitseq" {
+                        format = crate::conversion::OutputFormat::FitSeq;
+                    } else if arg == "-ser" {
+                        format = crate::conversion::OutputFormat::Ser;
                     } else {
                         return Err(unsupported(format!(
                             "convert option '{arg}' is not yet ported"
                         )));
                     }
                 }
-                let count = crate::conversion::convert(&self.directory, base, start, &out)?;
+                let count = crate::conversion::convert(
+                    &self.directory,
+                    base,
+                    start,
+                    &out,
+                    debayer,
+                    self.debayer_config(),
+                    format,
+                )?;
                 log(&format!("Conversion succeeded, {count} file(s) created"));
             }
             ("register", [sequence, tail @ ..]) => self.register(sequence, tail, &mut log)?,
@@ -320,7 +604,9 @@ impl Session {
             (
                 "cd" | "load" | "save" | "close" | "requires" | "stack" | "preprocess" | "register"
                 | "exit" | "set16bits" | "set32bits" | "convert" | "rmgreen" | "fmedian"
-                | "fixbanding",
+                | "fixbanding" | "neg" | "log" | "asinh" | "mtf" | "threshlo" | "threshhi"
+                | "thresh" | "fmul" | "fdiv" | "iadd" | "isub" | "imul" | "idiv" | "addmax"
+                | "fill2" | "split" | "new" | "setext" | "setcpu" | "setmem" | "setref",
                 _,
             ) => {
                 return Err(invalid(format!("invalid arguments for {command}")));
@@ -349,26 +635,39 @@ impl Session {
         let path = input_sequence(self.directory.join(name));
         let seq = Sequence::open(&path)?;
         let mut bias = None;
+        let mut bias_expr: Option<String> = None;
         let mut dark = None;
         let mut flat = None;
+        let mut dark_optim = false;
         let mut cfa = false;
         let mut equalize_cfa = false;
+        let mut fix_xtrans = false;
         let mut debayer = false;
+        let mut output_fitseq = false;
         let mut prefix = "pp_";
         for arg in args {
-            if let Some(name) = arg
-                .strip_prefix("-bias=")
-                .filter(|name| !name.is_empty() && !name.starts_with('='))
-            {
-                bias = Some(FitsImage::open(input_fits(self.directory.join(name)))?);
+            if let Some(val) = arg.strip_prefix("-bias=").filter(|name| !name.is_empty()) {
+                if let Some(expr) = val.strip_prefix('=') {
+                    bias_expr = Some(expr.to_owned());
+                    bias = None;
+                } else {
+                    bias = Some(FitsImage::open(input_fits(self.directory.join(val)))?);
+                    bias_expr = None;
+                }
             } else if let Some(name) = arg.strip_prefix("-dark=").filter(|name| !name.is_empty()) {
                 dark = Some(FitsImage::open(input_fits(self.directory.join(name)))?);
+            } else if arg == "-opt" {
+                dark_optim = true;
             } else if arg == "-cfa" {
                 cfa = true;
             } else if arg == "-equalize_cfa" {
                 equalize_cfa = true;
+            } else if arg == "-fix_xtrans" {
+                fix_xtrans = true;
             } else if arg == "-debayer" {
                 debayer = true;
+            } else if arg == "-fitseq" {
+                output_fitseq = true;
             } else if let Some(name) = arg.strip_prefix("-flat=").filter(|name| !name.is_empty()) {
                 flat = Some(FitsImage::open(input_fits(self.directory.join(name)))?);
             } else if let Some(name) = arg.strip_prefix("-prefix=").filter(|name| !name.is_empty())
@@ -380,6 +679,32 @@ impl Session {
                 )));
             }
         }
+        let bias_level = if let Some(expr) = bias_expr.as_deref() {
+            let first_frame = match seq.kind() {
+                crate::sequence::Kind::Regular => FitsImage::open(seq.frame_path(&path, 0, "fit")?)?,
+                crate::sequence::Kind::FitsSequence => {
+                    let fs_path = crate::fitseq::fitseq_path(&path, seq.name())?;
+                    crate::fitseq::FitSeq::open(&fs_path)?.read_frame(0)?
+                }
+                crate::sequence::Kind::Ser => {
+                    crate::ser::Ser::open(path.with_extension("ser"))?.frame(0)?
+                }
+                _ => {
+                    return Err(unsupported("this sequence uses a container that is not yet supported"));
+                }
+            };
+            let key_offset = first_frame
+                .keyword("OFFSET")
+                .or_else(|| first_frame.keyword("BLKLEVEL"))
+                .and_then(|v| v.parse::<f64>().ok());
+            Some(crate::calibration::evaluate_synthetic_bias_level(
+                expr,
+                key_offset,
+                first_frame.bitpix() == 8,
+            )?)
+        } else {
+            None
+        };
         let calibration = Calibration {
             masters: Masters {
                 bias: bias.as_ref(),
@@ -390,10 +715,17 @@ impl Session {
         };
         let opts = PreprocessOptions {
             dark_map: dark.is_some(),
+            dark_optim,
+            bias_level,
             cfa,
             equalize_cfa,
+            fix_xtrans,
+            xtrans_af: self.xtrans_af,
+            xtrans_sample: self.xtrans_sample,
             debayer,
+            debayer_config: self.debayer_config(),
             force_16bit: self.force_16bit,
+            output_fitseq,
         };
         let (result, map) = preprocess_sequence(&path, &seq, calibration, prefix, opts)?;
         map.log(&mut log);
@@ -467,14 +799,17 @@ impl Session {
             minimum_pairs,
         };
         if shift_only {
-            if drizzle {
-                return Err(unsupported(
-                    "stack-time drizzle with -norot is not yet ported",
-                ));
-            }
-            let result =
+            let mut result =
                 registration::global_star_translation(&path, &sequence, options, |_, _| true)?;
-            result.sequence.save(&path, true)?;
+            if drizzle {
+                result.sequence.set_upscale_at_stacking(2.0);
+            }
+            let seq_out = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ser")) {
+                path.with_extension("seq")
+            } else {
+                path.clone()
+            };
+            result.sequence.save(&seq_out, true)?;
             log(&format!(
                 "Registration finished. {} frame(s) skipped.",
                 result.rejected
@@ -677,7 +1012,12 @@ impl Session {
         let output = output.unwrap_or_else(|| path.with_file_name(default_stack_name(&name)));
         result.image.save(output_fits(output)?, true)?;
         if let Some(sequence) = result.sequence {
-            sequence.save(&path, true)?;
+            let seq_out = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ser")) {
+                path.with_extension("seq")
+            } else {
+                path.clone()
+            };
+            sequence.save(&seq_out, true)?;
         }
         self.image = Some(result.image);
         Ok(())
@@ -698,9 +1038,20 @@ fn with_suffix(mut path: PathBuf, suffix: &str) -> PathBuf {
 }
 
 fn input_sequence(path: PathBuf) -> PathBuf {
-    let direct = with_suffix(path, ".seq");
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ser"))
+        && path.is_file()
+    {
+        return path;
+    }
+    let direct = with_suffix(path.clone(), ".seq");
     if direct.is_file() {
         return direct;
+    }
+    let ser = with_suffix(path, ".ser");
+    if ser.is_file() {
+        return ser;
     }
     if let Some(stem) = direct.file_stem().and_then(|stem| stem.to_str())
         && !stem.ends_with(['_', '-'])
@@ -722,16 +1073,20 @@ fn input_fits(path: PathBuf) -> PathBuf {
 }
 
 fn output_fits(path: PathBuf) -> io::Result<PathBuf> {
+    output_fits_with_ext(path, ".fit")
+}
+
+fn output_fits_with_ext(path: PathBuf, ext: &str) -> io::Result<PathBuf> {
     if path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("fz"))
+        .is_some_and(|e| e.eq_ignore_ascii_case("fz"))
     {
         return Err(unsupported("compressed FITS output is not yet supported"));
     }
     if has_fits_extension(&path) {
         Ok(path)
     } else {
-        Ok(with_suffix(path, ".fit"))
+        Ok(with_suffix(path, ext))
     }
 }
 

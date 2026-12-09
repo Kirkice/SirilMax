@@ -36,10 +36,17 @@ pub struct Calibration<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PreprocessOptions {
     pub dark_map: bool,
+    pub dark_optim: bool,
+    pub bias_level: Option<f32>,
     pub cfa: bool,
     pub equalize_cfa: bool,
+    pub fix_xtrans: bool,
+    pub xtrans_af: Option<(usize, usize, usize, usize)>,
+    pub xtrans_sample: Option<(usize, usize, usize, usize)>,
     pub debayer: bool,
+    pub debayer_config: crate::demosaicing::DebayerConfig,
     pub force_16bit: bool,
+    pub output_fitseq: bool,
 }
 
 #[derive(Default)]
@@ -202,6 +209,15 @@ impl Calibration<'_> {
             _ => return Err(invalid("invalid flat normalization factor")),
         };
         let size = source.width() as usize * source.height() as usize * source.channels();
+        let dark_k0 = if opts.dark_optim {
+            if let Some(dark) = self.masters.dark {
+                Some(dark_optimization_k0(source, dark, integer)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut output = Vec::new();
         output.try_reserve_exact(size).map_err(io::Error::other)?;
         for layer in 0..source.channels() {
@@ -224,12 +240,46 @@ impl Calibration<'_> {
                 } else {
                     normalized(source, pixel)
                 };
-                for (master, plane) in [bias, dark].into_iter().flatten() {
+                if let (Some(k0), Some((master, plane))) = (dark_k0, dark) {
                     if integer {
-                        let dark_word = word_for(source, master, plane[index]).round();
+                        let dark_word = if master.bitpix() > 0 {
+                            round_word(word(master, plane[index]) * k0)
+                        } else {
+                            word_for(source, master, f64::from(plane[index] as f32 * k0)).round()
+                        };
                         value = (value - dark_word).clamp(0.0, 65535.0);
                     } else {
+                        let dark_val = normalized(master, plane[index]) * k0;
+                        value = clip(value - dark_val);
+                    }
+                }
+                if let Some(level) = opts.bias_level {
+                    if integer {
+                        let pix = if source.bitpix() == 8 {
+                            value * INV_UCHAR_MAX_SINGLE
+                        } else {
+                            value * INV_USHRT_MAX_SINGLE
+                        };
+                        value = round_word((pix - level) * 65535.0);
+                    } else {
+                        value -= level;
+                    }
+                } else if let Some((master, plane)) = bias {
+                    if integer {
+                        let bias_word = word_for(source, master, plane[index]).round();
+                        value = (value - bias_word).clamp(0.0, 65535.0);
+                    } else {
                         value = clip(value - normalized(master, plane[index]));
+                    }
+                }
+                if dark_k0.is_none() {
+                    if let Some((master, plane)) = dark {
+                        if integer {
+                            let dark_word = word_for(source, master, plane[index]).round();
+                            value = (value - dark_word).clamp(0.0, 65535.0);
+                        } else {
+                            value = clip(value - normalized(master, plane[index]));
+                        }
                     }
                 }
                 if let Some((master, plane)) = flat {
@@ -297,12 +347,44 @@ pub(crate) fn preprocess_sequence(
     prefix: &str,
     opts: PreprocessOptions,
 ) -> io::Result<(PathBuf, DarkMap)> {
-    if sequence.kind() != Kind::Regular {
+    if !matches!(
+        sequence.kind(),
+        Kind::Regular | Kind::FitsSequence | Kind::Ser
+    ) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "only regular FITS input sequences can be pre-processed",
+            "only regular FITS, FITS cube, and SER input sequences can be pre-processed",
         ));
     }
+    let output_fitseq = opts.output_fitseq || sequence.kind() == Kind::FitsSequence;
+    let output_ser = !output_fitseq && sequence.kind() == Kind::Ser;
+    let mut opts = opts;
+    if output_ser {
+        // Upstream: allow_32bit_output = (output_seqtype == SEQ_REGULAR || output_seqtype == SEQ_FITSEQ) && !force_to_16bit
+        opts.force_16bit = true;
+    }
+    let fixed_dark = if opts.fix_xtrans {
+        if let Some(dark) = calibration.masters.dark {
+            let mut cloned = dark.clone();
+            let _ = crate::cfa::fix_xtrans_ac(&mut cloned, opts.xtrans_af, opts.xtrans_sample);
+            Some(cloned)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let fixed_bias = if opts.fix_xtrans {
+        if let Some(bias) = calibration.masters.bias {
+            let mut cloned = bias.clone();
+            let _ = crate::cfa::fix_xtrans_ac(&mut cloned, opts.xtrans_af, opts.xtrans_sample);
+            Some(cloned)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let equalized_flat = if opts.equalize_cfa {
         calibration
             .masters
@@ -313,6 +395,12 @@ pub(crate) fn preprocess_sequence(
         None
     };
     let mut calibration = calibration;
+    if let Some(dark) = fixed_dark.as_ref() {
+        calibration.masters.dark = Some(dark);
+    }
+    if let Some(bias) = fixed_bias.as_ref() {
+        calibration.masters.bias = Some(bias);
+    }
     if let Some(flat) = equalized_flat.as_ref() {
         calibration.masters.flat = Some(flat);
     }
@@ -329,13 +417,82 @@ pub(crate) fn preprocess_sequence(
     };
     let mut written = Vec::new();
     let result = (|| {
-        let reference = FitsImage::open(sequence.frame_path(source, 0, "fit")?)?;
+        let mut fitseq_in = if sequence.kind() == Kind::FitsSequence {
+            Some(crate::fitseq::FitSeq::open(
+                crate::fitseq::fitseq_path(source, sequence.name())?,
+            )?)
+        } else {
+            None
+        };
+        let mut ser_in = if sequence.kind() == Kind::Ser {
+            Some(crate::ser::Ser::open(source.with_extension("ser"))?)
+        } else {
+            None
+        };
+        let read_input = |index: usize,
+                          fitseq_in: &mut Option<crate::fitseq::FitSeq>,
+                          ser_in: &mut Option<crate::ser::Ser<std::io::BufReader<std::fs::File>>>|
+         -> io::Result<FitsImage> {
+            if let Some(fs) = fitseq_in.as_mut() {
+                fs.read_frame(index)
+            } else if let Some(ser) = ser_in.as_mut() {
+                ser.frame(index as u32)
+            } else {
+                FitsImage::open(sequence.frame_path(source, index, "fit")?)
+            }
+        };
+        let reference = read_input(0, &mut fitseq_in, &mut ser_in)?;
         let shape = (reference.width(), reference.height(), reference.channels());
         let layers = if opts.debayer && shape.2 == 1 {
             3
         } else {
             shape.2
         };
+        if output_fitseq {
+            let derived_name = format!("{prefix}{}", sequence.name().trim_end_matches('_'));
+            let output_seq = source.with_file_name(format!("{derived_name}.seq"));
+            let output_fit = source.with_file_name(format!("{derived_name}.fit"));
+            let mut writer = crate::fitseq::FitSeqWriter::create(&output_fit)?;
+            written.push(output_fit);
+            for index in 0..sequence.frames().len() {
+                let frame = read_input(index, &mut fitseq_in, &mut ser_in)?;
+                if (frame.width(), frame.height(), frame.channels()) != shape {
+                    return Err(invalid(
+                        "images in the sequence do not have the same dimensions",
+                    ));
+                }
+                let mut calibrated = calibration.apply_prepared(&frame, &map, opts)?;
+                if opts.debayer && calibrated.channels() == 1 {
+                    calibrated = crate::demosaicing::debayer_with_config(&calibrated, opts.debayer_config)?;
+                }
+                writer.write_frame(&calibrated)?;
+            }
+            writer.finish()?;
+            let derived = Sequence::for_fitseq(&derived_name, sequence.frames().len(), layers)?;
+            derived.save(&output_seq, true)?;
+            return Ok(output_seq);
+        }
+        if output_ser {
+            let derived_name = format!("{prefix}{}", sequence.name());
+            let output_ser_path = source.with_file_name(format!("{derived_name}.ser"));
+            let mut writer = crate::ser::SerWriter::create(&output_ser_path)?;
+            written.push(output_ser_path.clone());
+            for index in 0..sequence.frames().len() {
+                let frame = read_input(index, &mut fitseq_in, &mut ser_in)?;
+                if (frame.width(), frame.height(), frame.channels()) != shape {
+                    return Err(invalid(
+                        "images in the sequence do not have the same dimensions",
+                    ));
+                }
+                let mut calibrated = calibration.apply_prepared(&frame, &map, opts)?;
+                if opts.debayer && calibrated.channels() == 1 {
+                    calibrated = crate::demosaicing::debayer_with_config(&calibrated, opts.debayer_config)?;
+                }
+                writer.write_frame(&calibrated)?;
+            }
+            writer.finish()?;
+            return Ok(output_ser_path);
+        }
         let derived = sequence.regular_with_prefix(prefix, layers)?;
         let output = source.with_file_name(format!("{}.seq", derived.name()));
         if output.exists() {
@@ -345,7 +502,7 @@ pub(crate) fn preprocess_sequence(
             ));
         }
         for index in 0..sequence.frames().len() {
-            let frame = FitsImage::open(sequence.frame_path(source, index, "fit")?)?;
+            let frame = read_input(index, &mut fitseq_in, &mut ser_in)?;
             if (frame.width(), frame.height(), frame.channels()) != shape {
                 return Err(invalid(
                     "images in the sequence do not have the same dimensions",
@@ -354,7 +511,7 @@ pub(crate) fn preprocess_sequence(
             let target = source.with_file_name(format!("{}.fit", derived.regular_stem(index)?));
             let mut calibrated = calibration.apply_prepared(&frame, &map, opts)?;
             if opts.debayer && calibrated.channels() == 1 {
-                calibrated = crate::rcd::debayer(&calibrated)?;
+                calibrated = crate::demosaicing::debayer_with_config(&calibrated, opts.debayer_config)?;
             }
             calibrated.save(&target, false)?;
             written.push(target);
@@ -475,6 +632,178 @@ fn flat_mean(image: &FitsImage, integer: bool) -> io::Result<f32> {
     Ok(level)
 }
 
+const INV_UCHAR_MAX_SINGLE: f32 = 0.0039215686;
+const INV_USHRT_MAX_SINGLE: f32 = 0.000015259022;
+
+fn evaluate_noise_of_calibrated_image(
+    source: &FitsImage,
+    dark: &FitsImage,
+    k: f32,
+    integer: bool,
+) -> Option<f32> {
+    let rx = source.width() as i64;
+    let ry = source.height() as i64;
+    let size = 512_i64;
+    let ax = (rx - size) / 2;
+    let ay = (ry - size) / 2;
+    let (x0, y0, w, h) = if ax >= 0 && ay >= 0 && ax + size <= rx && ay + size <= ry {
+        // Siril's select_area_* converts top-down area.y into bottom-up FITS row:
+        // row_start = ry - area.y - area.h
+        (ax as usize, (ry - ay - size) as usize, size as usize, size as usize)
+    } else {
+        (0, 0, rx as usize, ry as usize)
+    };
+    let width = source.width() as usize;
+    let mut noise = 0.0_f32;
+    let norm_val = if !integer || source.bitpix() < 0 {
+        1.0_f64
+    } else if source.bitpix() == 8 {
+        255.0_f64
+    } else {
+        65535.0_f64
+    };
+    for chan in 0..source.channels() {
+        let s_plane = source.plane(chan).unwrap();
+        let d_plane = dark.plane(chan).unwrap();
+        let mut ngood = 0_u64;
+        let mut sum = 0.0_f64;
+        let mut sum2 = 0.0_f64;
+        for row in y0..y0 + h {
+            let base = row * width + x0;
+            for col in 0..w {
+                let idx = base + col;
+                let v = if integer {
+                    let sv = word(source, s_plane[idx]);
+                    let dv = if dark.bitpix() > 0 {
+                        round_word(word(dark, d_plane[idx]) * k)
+                    } else {
+                        word_for(source, dark, f64::from(d_plane[idx] as f32 * k)).round()
+                    };
+                    (sv - dv).clamp(0.0, 65535.0)
+                } else {
+                    let sv = normalized(source, s_plane[idx]);
+                    let dv = normalized(dark, d_plane[idx]) * k;
+                    clip(sv - dv)
+                };
+                if v != 0.0 {
+                    ngood += 1;
+                    let vd = f64::from(v);
+                    sum += vd;
+                    sum2 += vd * vd;
+                }
+            }
+        }
+        if ngood == 0 {
+            return None;
+        }
+        let sigma = if ngood > 1 {
+            let mean = sum / ngood as f64;
+            ((sum2 / ngood as f64) - mean * mean).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        noise += (sigma / norm_val) as f32;
+    }
+    Some(noise)
+}
+
+fn dark_optimization_k0(source: &FitsImage, dark: &FitsImage, integer: bool) -> io::Result<f32> {
+    let gr = (5.0_f32.sqrt() - 1.0_f32) * 0.5_f32;
+    let mut a = 0.0_f32;
+    let mut b = 2.0_f32;
+    let tol = 0.001_f32;
+    let mut c = b - gr * (b - a);
+    let mut d = a + gr * (b - a);
+    let mut fc = evaluate_noise_of_calibrated_image(source, dark, c, integer)
+        .ok_or_else(|| invalid("Dark optimization statistics failed"))?;
+    let mut fd = evaluate_noise_of_calibrated_image(source, dark, d, integer)
+        .ok_or_else(|| invalid("Dark optimization statistics failed"))?;
+    if fc == fd {
+        return Ok(1.0_f32);
+    }
+    loop {
+        if fc < 0.0 || fd < 0.0 {
+            return Err(invalid("Dark optimization failed"));
+        }
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - gr * (b - a);
+            fc = evaluate_noise_of_calibrated_image(source, dark, c, integer)
+                .ok_or_else(|| invalid("Dark optimization statistics failed"))?;
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + gr * (b - a);
+            fd = evaluate_noise_of_calibrated_image(source, dark, d, integer)
+                .ok_or_else(|| invalid("Dark optimization statistics failed"))?;
+        }
+        if (c - d).abs() <= tol {
+            break;
+        }
+    }
+    Ok((b + a) * 0.5_f32)
+}
+
+pub(crate) fn evaluate_synthetic_bias_level(
+    expression: &str,
+    frame_offset: Option<f64>,
+    orig_byte: bool,
+) -> io::Result<f32> {
+    let expr = expression.trim();
+    let offset_level: i64 = if let Some((lhs, rhs)) = expr.rsplit_once('*') {
+        if !(lhs.starts_with('$') || rhs.starts_with('$')) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("The offset value could not be parsed from expression: {expr}"),
+            ));
+        }
+        let mult_str = if lhs.starts_with('$') { rhs } else { lhs };
+        let mult: u64 = mult_str
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("The offset value could not be parsed from expression: {expr}"),
+                )
+            })?;
+        let key_offset = frame_offset.unwrap_or(0.0);
+        let level = (mult as f64 * key_offset) as i64;
+        if level == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("The offset value could not be parsed from expression: {expr}"),
+            ));
+        }
+        level
+    } else {
+        let level: i64 = expr
+            .parse()
+            .ok()
+            .filter(|&v| v != 0)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("The offset value could not be parsed from expression: {expr}"),
+                )
+            })?;
+        level
+    };
+    let maxlevel: i64 = if orig_byte { 255 } else { 65535 };
+    if offset_level > maxlevel || offset_level < -maxlevel {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("The offset value is out of allowable bounds [-{maxlevel},{maxlevel}]"),
+        ));
+    }
+    Ok(offset_level as f32 * INV_USHRT_MAX_SINGLE)
+}
+
 fn validate_depth(image: &FitsImage) -> io::Result<()> {
     if image.unscaled_integer()
         || image.unscaled_float()
@@ -502,9 +831,9 @@ fn normalized(image: &FitsImage, value: f64) -> f32 {
     let value = value as f32 + if image.signed_short() { 32768.0 } else { 0.0 };
     value
         * if image.bitpix() == 8 {
-            1.0 / 255.0
+            INV_UCHAR_MAX_SINGLE
         } else {
-            1.0 / 65535.0
+            INV_USHRT_MAX_SINGLE
         }
 }
 

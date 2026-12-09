@@ -9,12 +9,37 @@ use std::{
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
-pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> io::Result<usize> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Regular,
+    FitSeq,
+    Ser,
+}
+
+pub(crate) fn convert(
+    source: &Path,
+    base: &str,
+    start: u32,
+    output: &Path,
+    debayer: bool,
+    debayer_cfg: crate::demosaicing::DebayerConfig,
+    format: OutputFormat,
+) -> io::Result<usize> {
     validate_basename(base)?;
-    let stem = if base.ends_with(['_', '-']) {
-        base.to_owned()
-    } else {
-        format!("{base}_")
+    let stem = match format {
+        OutputFormat::FitSeq => base.trim_end_matches(['_', '-']).to_owned(),
+        OutputFormat::Ser => base
+            .strip_suffix(".ser")
+            .unwrap_or(base)
+            .trim_end_matches(['_', '-'])
+            .to_owned(),
+        OutputFormat::Regular => {
+            if base.ends_with(['_', '-']) {
+                base.to_owned()
+            } else {
+                format!("{base}_")
+            }
+        }
     };
     let mut inputs = Vec::new();
     for entry in fs::read_dir(source)? {
@@ -24,7 +49,88 @@ pub(crate) fn convert(source: &Path, base: &str, start: u32, output: &Path) -> i
         }
     }
     let descriptor = output.join(format!("{stem}.seq"));
-    convert_inputs(inputs, &stem, start, &descriptor, None, false)
+    match format {
+        OutputFormat::Regular => {
+            convert_inputs(inputs, &stem, start, &descriptor, None, false, debayer, debayer_cfg)
+        }
+        OutputFormat::FitSeq => convert_fitseq(inputs, &stem, output, &descriptor, debayer, debayer_cfg),
+        OutputFormat::Ser => convert_ser(inputs, &stem, output, debayer, debayer_cfg),
+    }
+}
+
+fn convert_ser(
+    mut inputs: Vec<PathBuf>,
+    stem: &str,
+    output: &Path,
+    debayer: bool,
+    debayer_cfg: crate::demosaicing::DebayerConfig,
+) -> io::Result<usize> {
+    inputs.sort_by(|a, b| {
+        natural(
+            &a.file_name().unwrap_or_default().to_string_lossy(),
+            &b.file_name().unwrap_or_default().to_string_lossy(),
+        )
+    });
+    if inputs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No files were found for convert",
+        ));
+    }
+    fs::create_dir_all(output)?;
+    let target = output.join(format!("{stem}.ser"));
+    let mut writer = crate::ser::SerWriter::create(&target)?;
+    let mut count = 0usize;
+    for input in &inputs {
+        let mut image = image_io::open(input)?;
+        if debayer && image.channels() == 1 {
+            image = crate::demosaicing::debayer_with_config(&image, debayer_cfg)?;
+        }
+        writer.write_frame(&image)?;
+        count += 1;
+    }
+    writer.finish()?;
+    Ok(count)
+}
+
+fn convert_fitseq(
+    mut inputs: Vec<PathBuf>,
+    stem: &str,
+    output: &Path,
+    descriptor: &Path,
+    debayer: bool,
+    debayer_cfg: crate::demosaicing::DebayerConfig,
+) -> io::Result<usize> {
+    inputs.sort_by(|a, b| {
+        natural(
+            &a.file_name().unwrap_or_default().to_string_lossy(),
+            &b.file_name().unwrap_or_default().to_string_lossy(),
+        )
+    });
+    if inputs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No files were found for convert",
+        ));
+    }
+    fs::create_dir_all(output)?;
+    let target = output.join(format!("{stem}.fit"));
+    let mut writer = crate::fitseq::FitSeqWriter::create(&target)?;
+    let mut layers = 1usize;
+    let mut count = 0usize;
+    for input in &inputs {
+        let mut image = image_io::open(input)?;
+        if debayer && image.channels() == 1 {
+            image = crate::demosaicing::debayer_with_config(&image, debayer_cfg)?;
+        }
+        layers = image.channels();
+        writer.write_frame(&image)?;
+        count += 1;
+    }
+    writer.finish()?;
+    let seq = Sequence::for_fitseq(stem, count, layers)?;
+    seq.save(descriptor, true)?;
+    Ok(count)
 }
 
 /// Import only these files into a new regular FITS sequence, without overwriting
@@ -55,7 +161,16 @@ pub fn convert_files(
             "invalid conversion basename",
         ));
     }
-    convert_inputs(inputs, stem, start, descriptor, Some(cancelled), true)
+    convert_inputs(
+        inputs,
+        stem,
+        start,
+        descriptor,
+        Some(cancelled),
+        true,
+        false,
+        crate::demosaicing::DebayerConfig::default(),
+    )
 }
 
 fn validate_basename(base: &str) -> io::Result<()> {
@@ -82,6 +197,7 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_inputs(
     mut inputs: Vec<PathBuf>,
     stem: &str,
@@ -89,6 +205,8 @@ fn convert_inputs(
     descriptor: &Path,
     cancelled: Option<&AtomicBool>,
     uniform: bool,
+    debayer: bool,
+    debayer_cfg: crate::demosaicing::DebayerConfig,
 ) -> io::Result<usize> {
     inputs.sort_by(|a, b| {
         natural(
@@ -125,7 +243,13 @@ fn convert_inputs(
                 .checked_add(offset as u32)
                 .filter(|v| *v < 65535)
                 .ok_or_else(|| io::Error::other("conversion frame number out of range"))?;
-            let image = image_io::open(input)?;
+            let mut image = image_io::open(input)?;
+            let was_debayered = if debayer && image.channels() == 1 {
+                image = crate::demosaicing::debayer_with_config(&image, debayer_cfg)?;
+                true
+            } else {
+                false
+            };
             let dimensions = (image.width(), image.height(), image.channels());
             if *shape.get_or_insert(dimensions) != dimensions && uniform {
                 return Err(io::Error::new(
@@ -142,7 +266,7 @@ fn convert_inputs(
                         .iter()
                         .any(|v| ext.eq_ignore_ascii_case(v))
                 });
-            if is_fits {
+            if is_fits && !was_debayered {
                 crate::output::write_atomic(&target, false, |out| {
                     io::copy(&mut fs::File::open(input)?, out)?;
                     Ok(())

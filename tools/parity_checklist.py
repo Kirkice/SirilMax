@@ -113,9 +113,39 @@ def case_row(group, name, fixture):
             if name == 'integration':
                 links += ['command/stack']
                 behavior += '; stack registered frames with sum'
+        elif fixture in (stack.demosaic_fixture, stack.xtrans_demosaic_fixture):
+            depth = 'set32bits' if group.endswith('-float32') else 'set16bits'
+            cmd = 'convert rgb -debayer' if name.startswith('rgb_') else 'preprocess light_ -debayer'
+            links += ['flag/initfile', 'command/setcpu', f'command/{depth}', 'command/' + cmd.split()[0]]
+            behavior = f'{cmd} with pinned {group.removeprefix("demosaic-")} settings'
+        elif fixture is stack.fix_xtrans_fixture:
+            links += ['flag/initfile', 'command/setcpu', 'command/set32bits', 'command/fix_xtrans']
+            links += ['command/load', 'command/save'] if name == 'corrected' else ['command/preprocess']
+            behavior = 'Correct X-Trans autofocus artifacts with configured AF/sample areas'
+        elif fixture is stack.pipeline_container_fixture:
+            links += ['command/convert', 'command/preprocess', 'command/register', 'command/stack', 'command/set32bits']
+            behavior = f"Deep-sky pipeline on {group.removeprefix('pipeline-')} container (convert/preprocess/register/stack)"
+        elif fixture is stack.dark_opt_fixture:
+            links += ['command/preprocess', 'command/set32bits']
+            behavior = 'Preprocess FITS with -dark=... -opt and synthetic -bias==2*$OFFSET'
+        elif fixture is stack.nonnorm_float_stack_fixture:
+            links += ['command/stack', 'command/set32bits']
+            behavior = 'Stack non-normalized float32 FITS sequence without rescaling'
         elif fixture in (stack.pixel_fixture, stack.denoise_fixture):
-            command = (stack.PIXEL_COMMANDS if fixture is stack.pixel_fixture else stack.DENOISE_COMMANDS)[name]
+            if fixture is stack.pixel_fixture:
+                if name in stack.PIXEL_COMMANDS:
+                    command = stack.PIXEL_COMMANDS[name]
+                elif name.startswith("split_"):
+                    command = "split split_r split_g split_b"
+                elif name.endswith("16"):
+                    command = stack.PIXEL_COMMANDS[name.removesuffix("16")]
+                else:
+                    raise KeyError(name)
+            else:
+                command = stack.DENOISE_COMMANDS[name]
             links += ['command/load', 'command/save', 'command/' + command.split()[0]]
+            if name.endswith("16"):
+                links.append('command/set16bits')
             behavior = 'load FITS; ' + command + '; save FITS'
         elif fixture is stack.geometry_fixture:
             links += ['command/load', 'command/save', f'command/{name}']
@@ -130,6 +160,8 @@ def case_row(group, name, fixture):
             behavior = 'stack lights_ ' + (stack.METHODS | stack.FORCED)[name]
         criterion = ('Compare saved FITS layout, OBJECT, EXPTIME, DATE-OBS, EXPSTART and EXPEND; '
                      'integer pixels exact; normalized float fixture tolerance 1e-7 absolute.')
+        if fixture in (stack.demosaic_fixture, stack.fix_xtrans_fixture, stack.xtrans_demosaic_fixture):
+            criterion += ' Also match BAYERPAT, XBAYROFF, YBAYROFF and ROWORDER.'
         if name.endswith('.seq'):
             criterion = f'Match frame records, reference index and shift row count; shifts within {stack.SHIFT_TOLERANCE_PX} px.'
         elif name == 'selection':
@@ -160,6 +192,14 @@ def accepted_deviation(approval, reference, evidence):
                 and check.get('pass') is True
                 and check.get('candidate_horizontal_exact') is True
                 and check.get('reference_vertical_exact') is True)
+    if approval['check'] == 'xtrans-uninitialized-homo-fringe':
+        fringe = evidence.get('differences_by_border_distance') or {}
+        different = evidence.get('different_pixels')
+        return (evidence.get('metadata_differences') == {}
+                and isinstance(different, int) and different > 0
+                and len(fringe) > 0
+                and all(int(k) in (8, 9, 10) for k in fringe)
+                and sum(fringe.values()) == different)
     if approval['check'] != 'pnm-source':
         raise ValueError(f"unknown deviation check: {approval['check']}")
     source = evidence.get('candidate_source_check') or {}

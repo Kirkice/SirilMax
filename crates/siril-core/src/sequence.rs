@@ -84,11 +84,30 @@ impl Frame {
 
 impl Sequence {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ser"))
+        {
+            return Self::open_ser(path);
+        }
         let mut text = String::new();
         File::open(path)?
             .take(MAX_DESCRIPTOR + 1)
             .read_to_string(&mut text)?;
         Self::parse(&text)
+    }
+
+    /// Open a `.ser` file directly as a `Sequence` (matching Siril's auto-creation
+    /// of sequence metadata when referencing `name` or `name.ser` without a `.seq` file).
+    pub fn open_ser(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let ser = crate::ser::Ser::open(path)?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("invalid SER file name"))?;
+        Self::for_ser(stem, ser.frame_count(), ser.channels())
     }
 
     pub fn parse(text: &str) -> io::Result<Self> {
@@ -205,6 +224,38 @@ impl Sequence {
         Ok(seq)
     }
 
+    pub fn for_fitseq(name: &str, count: usize, layers: usize) -> io::Result<Self> {
+        if name.is_empty()
+            || name.contains(['\'', '\r', '\n'])
+            || !(1..=MAX_FRAMES).contains(&count)
+        {
+            return Err(invalid("invalid FITS sequence name or frame count"));
+        }
+        let mut records = vec![
+            Record::Header,
+            Record::Other("TF".into()),
+            Record::Other(format!("L {layers}")),
+        ];
+        records.extend((0..count).map(Record::Frame));
+        Ok(Self {
+            name: name.to_owned(),
+            start: 0,
+            width: 0,
+            reference: None,
+            version: Some(3),
+            layers: Some(layers as i32),
+            kind: Kind::FitsSequence,
+            records,
+            frames: (0..count)
+                .map(|number| Frame {
+                    number: number as i32,
+                    included: true,
+                    legacy_data: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
     pub fn for_ser(name: &str, count: u32, layers: usize) -> io::Result<Self> {
         if name.is_empty()
             || name.contains(['\'', '\r', '\n'])
@@ -303,6 +354,40 @@ impl Sequence {
                 Ok((x.round() as i32, y.round() as i32))
             })
             .collect()
+    }
+
+    pub(crate) fn upscale_at_stacking(&self) -> f64 {
+        for record in &self.records {
+            let Record::Other(record) = record else {
+                continue;
+            };
+            let mut fields = record.split_ascii_whitespace();
+            if fields.next() == Some("U") {
+                if let Some(value) =
+                    read_field::<f64>(&mut fields).filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    return value;
+                }
+            }
+        }
+        1.0
+    }
+
+    pub(crate) fn set_upscale_at_stacking(&mut self, scale: f64) {
+        self.records.retain(|record| {
+            !matches!(
+                record,
+                Record::Other(line) if line.split_ascii_whitespace().next() == Some("U")
+            )
+        });
+        if (scale - 1.0).abs() > 1e-6 {
+            let formatted = if (scale - scale.round()).abs() < 1e-6 {
+                format!("U {}", scale.round() as i64)
+            } else {
+                format!("U {scale}")
+            };
+            self.records.push(Record::Other(formatted));
+        }
     }
 
     pub(crate) fn replace_dft_layer(
