@@ -19,7 +19,7 @@ python tools/parity_checklist.py $ReferenceSource --report target/parity-workflo
 
 - 原版入口来自 `tools/parity_inventory.py`：去重后的 72 个动作、421 个具名控件信号绑定、32 个快捷键、118 个命令、6 个 CLI 选项、5 份安装的英语脚本（其中一份来自 `3rdparty/scripts/en`）。
 - [acceptance.json](acceptance.json) 记录部分实现及待扩展范围，例如动态 GUI、文件格式、WCS 和脚本端到端。静态入口可能指向同一行为，也不代表穷尽所有行为，不能据此计算复刻百分比。
-- `compare/...` 条目附原版实测证据。当前 **239 项对照通过、3 项批准差异、无未通过用例**（安装相机编解码 DLL，提供三个相机夹具）。PGM／PPM 的 8 位夹具按用户批准的例外验收：原版二进制哈希须匹配 [acceptance.json](acceptance.json)，独立解码源图后须与候选 FITS 零差异，并核对布局和 `ROWORDER`。原始不一致与重复性结果均保留。5 个 OSC 最终产物已在合成夹具上逐像素一致；实拍 M20 数据仍有配准差异。父级入口不因样例通过而自动整体验收。
+- `compare/...` 条目附原版实测证据。当前 **239 项对照通过、3 项批准差异、无未通过用例**（安装相机编解码 DLL，提供三个相机夹具）。PGM／PPM 的 8 位夹具按用户批准的例外验收：原版二进制哈希须匹配 [acceptance.json](acceptance.json)，独立解码源图后须与候选 FITS 零差异，并核对布局和 `ROWORDER`。原始不一致与重复性结果均保留。5 个 OSC 最终产物已在合成夹具上逐像素一致；实拍 M20 三帧默认 OSC 脚本已对齐，其余实拍脚本待复验。父级入口不因样例通过而自动整体验收。
 - 用 `--group`（可重复）仅复跑所选套件中的指定组；例如 `--suite formats --group format-pgm --group format-ppm` 会同时记录 PNM 原版本身的重复性。`--suite formats` 单独跑所有格式；`--suite shipped --upstream $ReferenceSource` 从固定 Git 提交原样读取脚本。报告对每个产物分别记录 `fits` 和 `runtime`；两者均通过才验收该产物。Ha/OIII 须写出两个匹配的 FITS，并以退出码 1 在第 79 行报告 `OIII_result` 不存在；提前失败或跳过像素比较都不算通过。`shipped_stages` 另列 OSC 中间 FITS 的诊断对照，不计入最终产物通过数。完整对照见 [复刻进度](PARITY.md)。
 
 ### CLI 启动选项
@@ -57,9 +57,9 @@ python tools/parity_real.py --candidate $Candidate --upstream $ReferenceSource -
 
 #### 实拍 M20 残差定位（三帧裁切）
 
-对三张字节相同的校准后光场，星点数、配对及顺序已对齐。将原版跟踪获得的有序星点坐标输入 Rust 拟合，两张重采样帧逐样本一致；原版矩阵直接交给 Rust 重采样也一致。用同一星点窗口和初值运行 GSL 2.6，可在试探步导致残差范数增长十倍以上时复现轨迹分叉；Rust 已补上强制缩小至十分之一的分支。当前仅配准对照仍有 51 和 24 个超差样本，完整 OSC 脚本最终产物仍有 1,881 个（最大绝对误差约 `3.90e-5`；容差仍为 `1e-7`）。没有将这批用例计为通过。
+三帧 M20 裁切的 `OSC_Preprocessing` 现已通过原版对照。12 个中间 FITS 和最终 `result.fit` 的最大绝对像素差全部为 0；所比元数据无差异，两端退出码均为 0。报告：`target/m20-analysis/m20-fringe-osc.json`。此结论仅适用于此次数据、脚本及运行配置，不覆盖其余实拍脚本。
 
-第三帧独立校准的 2,252,800 个样本完全一致。对同一 SHA-256 的校准 CFA 进行 RCD 去马赛克，固定原版本身在启用 1 个和 20 个线程时有 252 个样本超出容差，最大绝对误差约 `9.73e-6`；同次实验中两次 20 线程运行的样本一致。尚未定位线程差异涉及的确切缓冲区读取，也未将其批准为例外。报告保留在本地构建目录 `target/m20-analysis/`（`post-trust-region-osc.json` 与 `rcd-thread-*/report.json`）。
+两处修复分别通过独立实验定位：(1) PSF 拟合试探步溢出时，GSL 2.6 的缩放范数可能为 NaN；这一步被拒绝，但与有序的十倍残差增长采用不同的收缩系数。(2) RCD 遇到比双侧边界还窄的尾块时不写输出像素，但仍更新供后续块使用的方向缓冲区。仅撤销尾块对 `VH_Dir` 的更新，就能在第三帧红通道重现最后一个超差样本。单独改变原版线程配置（1 vs 20）仍会改变结果（见 `target/m20-analysis/rcd-thread-*/report.json`）；未批准任何新例外。
 
 ### Windows GUI 后台冒烟测试（不截图）
 

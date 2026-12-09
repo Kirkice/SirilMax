@@ -48,12 +48,14 @@ pub(crate) fn debayer(image: &FitsImage) -> io::Result<FitsImage> {
         for x in (0..w).step_by(STEP) {
             let cols = TILE.min(w - x);
             let rows = TILE.min(h - y);
-            if cols <= 2 * BORDER || rows <= 2 * BORDER {
+            // rcd.cc skips equality, not smaller fringes. A narrow tile
+            // emits no pixels but refreshes the reused direction buffer.
+            if cols == 2 * BORDER || rows == 2 * BORDER {
                 continue;
             }
             tile.interpolate(&raw[y * w + x..], w, cols, rows, filter);
-            for ty in BORDER..rows - BORDER {
-                for tx in BORDER..cols - BORDER {
+            for ty in BORDER..rows.saturating_sub(BORDER) {
+                for tx in BORDER..cols.saturating_sub(BORDER) {
                     for c in 0..3 {
                         let index = c * w * h + (y + ty) * w + x + tx;
                         output[index] = f64::from((tile.rgb[c][ty * TILE + tx] * SCALE).max(0.0));
@@ -178,8 +180,8 @@ impl Tile {
         }
         // Vertical and horizontal directional strength.
         let a = &self.raw;
-        for y in 4..rows - 4 {
-            for x in 4..cols - 4 {
+        for y in 4..rows.saturating_sub(4) {
+            for x in 4..cols.saturating_sub(4) {
                 let i = y * TILE + x;
                 let v = (highpass(a, i - TILE, W) + highpass(a, i, W) + highpass(a, i + TILE, W))
                     .max(EPS2);
@@ -188,8 +190,8 @@ impl Tile {
                 self.vh[i] = v / (v + h);
             }
         }
-        for y in 2..rows - 2 {
-            for x in (2 + (color(f, 0, y) & 1)..cols - 2).step_by(2) {
+        for y in 2..rows.saturating_sub(2) {
+            for x in (2 + (color(f, 0, y) & 1)..cols.saturating_sub(2)).step_by(2) {
                 let i = y * TILE + x;
                 let p = |d| sample(a, i, d);
                 self.lp[i / 2] = a[i]
@@ -205,8 +207,8 @@ impl Tile {
                 0.25 * ((p(N + L) + p(N + R)) + (p(S + L) + p(S + R))),
             )
         };
-        for y in 4..rows - 4 {
-            for x in (4 + (color(f, 0, y) & 1)..cols - 4).step_by(2) {
+        for y in 4..rows.saturating_sub(4) {
+            for x in (4 + (color(f, 0, y) & 1)..cols.saturating_sub(4)).step_by(2) {
                 let i = y * TILE + x;
                 let p = |d| sample(a, i, d);
                 let grad = |d: isize| {
@@ -222,15 +224,15 @@ impl Tile {
                 self.rgb[1][i] = blend(discrim(i), h, v);
             }
         }
-        for y in 3..rows - 3 {
-            for x in (3..cols - 3).step_by(2) {
+        for y in 3..rows.saturating_sub(3) {
+            for x in (3..cols.saturating_sub(3)).step_by(2) {
                 let i = y * TILE + x;
                 self.p[i / 2] = highpass(a, i, S + R);
                 self.q[i / 2] = highpass(a, i, S + L);
             }
         }
-        for y in 4..rows - 4 {
-            for x in (4 + (color(f, 0, y) & 1)..cols - 4).step_by(2) {
+        for y in 4..rows.saturating_sub(4) {
+            for x in (4 + (color(f, 0, y) & 1)..cols.saturating_sub(4)).step_by(2) {
                 let i = y * TILE + x;
                 let (nw, sw) = ((i - TILE - 1) / 2, (i + TILE - 1) / 2);
                 let p = (self.p[nw] + self.p[i / 2] + self.p[sw + 1]).max(EPS2);
@@ -239,8 +241,8 @@ impl Tile {
             }
         }
         // Recover the other chroma at red/blue sites along the diagonals.
-        for y in 4..rows - 4 {
-            for x in (4 + (color(f, 0, y) & 1)..cols - 4).step_by(2) {
+        for y in 4..rows.saturating_sub(4) {
+            for x in (4 + (color(f, 0, y) & 1)..cols.saturating_sub(4)).step_by(2) {
                 let i = y * TILE + x;
                 let c = 2 - color(f, x, y);
                 let (nw, sw) = ((i - TILE - 1) / 2, (i + TILE - 1) / 2);
@@ -263,8 +265,8 @@ impl Tile {
             }
         }
         // Recover both chroma channels at green sites.
-        for y in 4..rows - 4 {
-            for x in (4 + (color(f, 1, y) & 1)..cols - 4).step_by(2) {
+        for y in 4..rows.saturating_sub(4) {
+            for x in (4 + (color(f, 1, y) & 1)..cols.saturating_sub(4)).step_by(2) {
                 let i = y * TILE + x;
                 for c in [0, 2] {
                     let p = |k| sample(&self.rgb[c], i, k);
@@ -289,6 +291,23 @@ impl Tile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outputless_fringe_refreshes_directions_for_the_next_tile_row() {
+        let (w, h) = (368, 352);
+        let input = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                (12 * ((73 * x + 37 * y + 13 * x * y) % 4096)) as f64
+            })
+            .collect();
+        let image =
+            FitsImage::from_unsigned(w as u32, h as u32, 1, false, input, &[("BAYERPAT", "RGGB")]);
+        let rgb = debayer(&image).unwrap();
+        // Siril 0.99.11, set16bits + preprocess mosaic -debayer.
+        let red = rgb.plane(0).unwrap();
+        assert_eq!((red[342 * w + 9], red[342 * w + 187]), (4773., 14950.));
+    }
 
     #[test]
     fn rcd_preserves_native_samples_through_tile_seams() {

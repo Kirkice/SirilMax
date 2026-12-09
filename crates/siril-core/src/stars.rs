@@ -186,6 +186,15 @@ mod tests {
     use super::matching_point;
 
     #[test]
+    fn trial_residual_norm_distinguishes_large_and_unordered_steps() {
+        let norm = |v: &[f64]| super::residual_norm(v.iter().copied());
+        assert_eq!(norm(&[0., -3., 4.]), 5.);
+        assert_eq!(norm(&[1e300]), 1e300);
+        assert_eq!(norm(&[f64::INFINITY, 1.]), f64::INFINITY);
+        assert!(norm(&[f64::INFINITY, f64::INFINITY]).is_nan());
+    }
+
+    #[test]
     fn registration_rounds_star_centers_in_top_down_coordinates() {
         let (x, y) = (142.59008037372007, 89.38996009214989);
         let point = matching_point((x, y), 640);
