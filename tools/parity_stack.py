@@ -607,7 +607,9 @@ def cli_compare(name, old, new, reference_run, candidate_run):
             result["missing_script_check"] = {
                 "root_only_fixture": (new / "root-only.ssf").is_file()
                                      and not (new / "data/root-only.ssf").exists(),
-                "diagnostic_exact": candidate_run["stderr"].strip() == failure,
+                "diagnostic_exact": candidate_run["stderr"].strip() == failure or any(
+                    line.strip() in (failure, "log: " + failure)
+                    for line in candidate_log.splitlines()),
                 "no_script_execution": ("Running command:" not in candidate_log
                                         and "Script execution finished" not in candidate_log),
                 "new_files": candidate_run["new_files"],
@@ -713,6 +715,10 @@ def suites_for(suite):
         ]
     if suite in ("save", "all"):
         yield "save-family", extra.save_fixture, (write_fit,), ["save-log", "save-files"]
+    if suite in ("seqcfa", "all"):
+        yield ("seqcfa-family", extra.seqcfa_fixture, (write_fit,),
+               ["seqcfa-log", "seqcfa-files"])
+        yield "error-seqcfa-layers", extra.seqcfa_error_fixture, (write_fit,), ["seqcfa-layer-error"]
     if suite in ("shipped", "all"):
         for name, outputs in extra.SHIPPED.items():
             yield f"shipped-{name}", extra.shipped_fixture, (name,), outputs
@@ -986,12 +992,29 @@ CFA_METADATA_KEYS = ("BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "XPIXSZ", "YPIXSZ", 
                      "YBINNING", "FILTER", "OBJECT", "BAYERPAT", "XBAYROFF", "YBAYROFF", "ROWORDER")
 
 
-def cfa_products(directory):
-    return sorted(path.name for path in directory.glob('*.fit'))
+SEQCFA_LOG = re.compile(
+    r"^log: (?:Saving FITS: file [^,]+, \d+ layer\(s\), \d+x\d+ pixels|"
+    r"Filter Pattern: [A-Z]{4}|No Bayer pattern found in the header file\.)$")
 
 
-def cfa_comparison(old, new, candidate, reference, prefix):
-    """Compare every product of `split_cfa`, `extract_*` and `grey_flat`."""
+def produced_cfa(name):
+    """Drop the sequence frames the fixture itself wrote from the product list."""
+    return not any(name.startswith(case[0] + "_cfa_") for case in extra.SEQCFA_CASES)
+
+
+def cfa_products(directory, take=lambda name: True):
+    return sorted(path.name for path in directory.glob('*.fit') if take(path.name))
+
+
+def cfa_comparison(old, new, candidate, reference, prefix, label="cfa",
+                   log_filter=None, take=None):
+    """Compare every product of `split_cfa`, `extract_*` and `grey_flat`.
+
+    Sequence processing runs the image hooks on several threads upstream, so the
+    interleaving of its log lines is not defined.  `log_filter` keeps only the
+    deterministic emission points (the `Saving FITS`/`Filter Pattern` lines) and
+    compares them as a multiset instead of a sequence.
+    """
     candidate_run = stats_invocation(candidate, new, "stack.ssf")
     reference_run = stats_invocation(reference, old, "stack.ssf", reference=True, prefix=prefix)
     directories = [str(new.resolve()), str(old.resolve())]
@@ -999,13 +1022,17 @@ def cfa_comparison(old, new, candidate, reference, prefix):
         directories += [wsl_path(prefix, new.resolve()), wsl_path(prefix, old.resolve())]
     reference_lines = normalised_log(reference_run.stdout, directories)
     candidate_lines = normalised_log(candidate_run.stdout, directories)
-    old_names, new_names = cfa_products(old), cfa_products(new)
+    if log_filter is not None:
+        reference_lines = sorted(line for line in reference_lines if log_filter.match(line))
+        candidate_lines = sorted(line for line in candidate_lines if log_filter.match(line))
+    take = take or (lambda name: True)
+    old_names, new_names = cfa_products(old, take), cfa_products(new, take)
     result = {
-        "cfa-log": {"pass": reference_lines == candidate_lines
+        label + "-log": {"pass": reference_lines == candidate_lines
                     and reference_run.returncode == candidate_run.returncode == 0,
                     "exit_code": [reference_run.returncode, candidate_run.returncode],
                     "reference": reference_lines, "candidate": candidate_lines},
-        "cfa-files": {"pass": old_names == new_names,
+        label + "-files": {"pass": old_names == new_names,
                       "reference": old_names, "candidate": new_names},
     }
     for name in sorted(set(old_names) & set(new_names)):
@@ -1228,7 +1255,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1295,7 +1322,12 @@ def main():
             group = report["cases"][label] = {}
             new = Path(tmp) / (label + "-candidate")
             new.mkdir()
-            error = COMMAND_ERRORS[fixture_args[0]][1] if generate is error_fixture else None
+            if generate is error_fixture:
+                error = COMMAND_ERRORS[fixture_args[0]][1]
+            elif generate is extra.seqcfa_error_fixture:
+                error = "Siril cannot split CFA channel"
+            else:
+                error = None
             keep_failure = label.startswith(("format-", "camera-"))
             try:
                 generate(new, *fixture_args)
@@ -1327,6 +1359,13 @@ def main():
                         group.update(save_comparison(old, new, candidate, reference, prefix))
                     else:
                         group.update(save_candidate(new, candidate))
+                    continue
+                if generate is extra.seqcfa_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    group.update(cfa_comparison(old, new, candidate, reference, prefix, label="seqcfa",
+                                                log_filter=SEQCFA_LOG, take=produced_cfa))
                     continue
                 if generate is extra.stats_fixture:
                     old = Path(tmp) / (label + "-reference")

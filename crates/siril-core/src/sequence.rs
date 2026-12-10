@@ -816,13 +816,211 @@ fn read_field<'a, T: std::str::FromStr>(fields: &mut impl Iterator<Item = &'a st
     fields.next()?.parse().ok()
 }
 
+/// Splits a frame file name into the sequence base name and its index, the way
+/// `get_index_and_basename()` in `sequence.c` does. `fixed` is the zero padding
+/// width of the index, and is only non-zero when the index is zero-padded.
+pub(crate) fn index_and_basename(file_name: &str, extension: &str) -> Option<(String, u32, usize)> {
+    let extension = extension.trim_start_matches('.');
+    // `fnlen < strlen(com.pref.ext) + 2` rejects names without a digit.
+    if file_name.len() < extension.len() + 2 {
+        return None;
+    }
+    let stem = file_name.strip_suffix(extension)?.strip_suffix('.')?;
+    let start = stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let digits = &stem[start..];
+    if digits.is_empty() || start == 0 {
+        return None;
+    }
+    let fixed = if digits.starts_with('0') { digits.len() } else { 0 };
+    Some((stem[..start].to_owned(), digits.parse().ok()?, fixed))
+}
+
+/// One regular sequence discovered by [`check_sequences`].
+struct Discovered {
+    name: String,
+    begin: u32,
+    end: u32,
+    fixed: usize,
+}
+
+/// Port of `check_seq(0)` from `sequence.c`: scan `directory` for sequences and
+/// create the `.seq` descriptor of every sequence that does not have one yet.
+/// Upstream sequence names are relative to the working directory, which is why
+/// the messages show bare names.
+pub(crate) fn check_sequences(
+    directory: &Path,
+    extension: &str,
+    raw: &mut impl FnMut(&str),
+    log: &mut impl FnMut(&str),
+) -> io::Result<bool> {
+    let extension = extension.trim_start_matches('.');
+    let entries: Vec<String> = std::fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    let mut created = false;
+    let mut discovered: Vec<Discovered> = Vec::new();
+    for file in &entries {
+        let Some((name, suffix)) = file.rsplit_once('.') else {
+            continue;
+        };
+        if suffix.eq_ignore_ascii_case("ser") {
+            // `check_seq_one_file()`: a SER is a sequence of its own.
+            let Ok(ser) = crate::ser::Ser::open(directory.join(file)) else {
+                continue;
+            };
+            let frames = ser.frame_count() as u32;
+            if frames <= 1 {
+                continue;
+            }
+            created |= build_descriptor(
+                directory,
+                name,
+                0,
+                frames,
+                0,
+                Some('S'),
+                (0..frames).collect(),
+                raw,
+            )?;
+        } else if suffix.eq_ignore_ascii_case(extension) {
+            // `fitseq_is_fitseq()`: a multi-HDU FITS cube is a sequence too.
+            if let Ok(cube) = crate::fitseq::FitSeq::open(directory.join(file))
+                && cube.frame_count() > 1
+            {
+                let frames = cube.frame_count() as u32;
+                created |= build_descriptor(
+                    directory,
+                    name,
+                    0,
+                    frames,
+                    0,
+                    Some('F'),
+                    (0..frames).collect(),
+                    raw,
+                )?;
+                continue;
+            }
+            let Some((name, index, fixed)) = index_and_basename(file, extension) else {
+                continue;
+            };
+            match discovered.iter_mut().find(|seq| seq.name == name) {
+                Some(seq) => {
+                    seq.begin = seq.begin.min(index);
+                    seq.end = seq.end.max(index);
+                    seq.fixed = seq.fixed.max(fixed);
+                }
+                None => discovered.push(Discovered {
+                    name,
+                    begin: index,
+                    end: index,
+                    fixed,
+                }),
+            }
+        }
+    }
+    for seq in discovered {
+        // `buildseqfile()` gives up on single-frame sequences.
+        if seq.begin == seq.end {
+            continue;
+        }
+        if seq_descriptor_exists(directory, &seq.name) {
+            raw(&format!(
+                "seqfile '{}.seq' already exists, not overwriting",
+                seq.name
+            ));
+            continue;
+        }
+        let first = directory.join(frame_file_name(&seq.name, seq.begin, seq.fixed, extension));
+        if !first.is_file() {
+            log(&format!(
+                "The sequence {} doesn't start at the frame number {} with the specified fixed size index ({}). Cannot load.",
+                seq.name, seq.begin, seq.fixed
+            ));
+            continue;
+        }
+        let frames = (seq.begin..=seq.end)
+            .filter(|index| {
+                directory
+                    .join(frame_file_name(&seq.name, *index, seq.fixed, extension))
+                    .is_file()
+            })
+            .collect::<Vec<_>>();
+        created |= build_descriptor(
+            directory,
+            &seq.name,
+            seq.begin,
+            frames.len() as u32,
+            seq.fixed,
+            None,
+            frames,
+            raw,
+        )?;
+        raw(&format!(
+            "Sequence found: {} {}->{}",
+            seq.name, seq.begin, seq.end
+        ));
+    }
+    Ok(created)
+}
+
+fn seq_descriptor_exists(directory: &Path, name: &str) -> bool {
+    directory.join(format!("{name}.seq")).is_file()
+}
+
+fn frame_file_name(name: &str, index: u32, fixed: usize, extension: &str) -> String {
+    if fixed > 1 {
+        format!("{name}{index:0fixed$}.{extension}")
+    } else {
+        format!("{name}{index}.{extension}")
+    }
+}
+
+/// Port of `buildseqfile()`/`writeseqfile()`. The layer count is not known at
+/// this point in upstream code, so the descriptor carries `L -1`.
+fn build_descriptor(
+    directory: &Path,
+    name: &str,
+    begin: u32,
+    number: u32,
+    fixed: usize,
+    kind: Option<char>,
+    frames: Vec<u32>,
+    raw: &mut impl FnMut(&str),
+) -> io::Result<bool> {
+    if seq_descriptor_exists(directory, name) {
+        raw(&format!("seqfile '{name}.seq' already exists, not overwriting"));
+        return Ok(false);
+    }
+    raw(&format!("Writing sequence file {name}.seq"));
+    let mut text = String::from(SEQ_HEADER);
+    text.push_str(&format!(
+        "S '{name}' {begin} {number} {number} {fixed} -1 {CURRENT_VERSION}\n"
+    ));
+    if let Some(kind) = kind {
+        text.push_str(&format!("T{kind}\n"));
+    }
+    text.push_str("L -1\n");
+    for frame in frames {
+        text.push_str(&format!("I {frame} 1\n"));
+    }
+    crate::output::write_atomic(&directory.join(format!("{name}.seq")), false, |writer| {
+        writer.write_all(text.as_bytes())
+    })?;
+    Ok(true)
+}
+
+const CURRENT_VERSION: i32 = 3;
+const SEQ_HEADER: &str = "#Siril sequence file. Contains list of files (images), selection, and registration data\n#S 'sequence_name' start_index nb_images nb_selected fixed_len reference_image version\n";
+
 fn split_name(text: &str) -> Option<(&str, &str)> {
-    let (name, tail) = if let Some(text) = text.strip_prefix('\'') {
-        text.split_once('\'')?
+    let (name, tail) = if let Some(text) = text.strip_prefix("'") {
+        text.split_once("'")?
     } else {
         text.split_at(text.find(char::is_whitespace)?)
     };
-    (!name.is_empty() && !name.contains('\'') && tail.starts_with(char::is_whitespace))
+    (!name.is_empty() && !name.contains("'") && tail.starts_with(char::is_whitespace))
         .then_some((name, tail))
 }
 
@@ -832,4 +1030,96 @@ fn sibling_prefix(name: &str) -> bool {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_and_basename_follows_the_upstream_rules() {
+        assert_eq!(
+            index_and_basename("light_00003.fit", "fit"),
+            Some(("light_".into(), 3, 5))
+        );
+        assert_eq!(
+            index_and_basename("light_3.fit", "fit"),
+            Some(("light_".into(), 3, 0))
+        );
+        // A name that is only digits has no base name.
+        assert_eq!(index_and_basename("00003.fit", "fit"), None);
+        // The name must actually end with the configured extension.
+        assert_eq!(index_and_basename("light_00003.fits", "fit"), None);
+        // `fixed` is only set when the index starts with a zero.
+        assert_eq!(index_and_basename("l1000.fit", "fit"), Some(("l".into(), 1000, 0)));
+    }
+
+    #[test]
+    fn check_sequences_writes_the_upstream_descriptor_without_layers() {
+        let directory = tempfile::tempdir().unwrap();
+        for index in [1, 2, 3] {
+            std::fs::write(directory.path().join(format!("light_{index:05}.fit")), b"")
+                .unwrap();
+        }
+        let mut raw = Vec::new();
+        let mut log = Vec::new();
+        let created = check_sequences(
+            directory.path(),
+            ".fit",
+            &mut |line| raw.push(line.to_owned()),
+            &mut |line| log.push(line.to_owned()),
+        )
+        .unwrap();
+        assert!(created);
+        assert_eq!(
+            raw,
+            vec![
+                "Writing sequence file light_.seq".to_owned(),
+                "Sequence found: light_ 1->3".to_owned(),
+            ]
+        );
+        assert!(log.is_empty());
+        let text = std::fs::read_to_string(directory.path().join("light_.seq")).unwrap();
+        assert_eq!(
+            text,
+            "#Siril sequence file. Contains list of files (images), selection, and registration data\n\
+             #S 'sequence_name' start_index nb_images nb_selected fixed_len reference_image version\n\
+             S 'light_' 1 3 3 5 -1 3\n\
+             L -1\n\
+             I 1 1\n\
+             I 2 1\n\
+             I 3 1\n"
+        );
+        // A second scan reports the existing descriptor and creates nothing.
+        raw.clear();
+        assert!(
+            !check_sequences(
+                directory.path(),
+                ".fit",
+                &mut |line| raw.push(line.to_owned()),
+                &mut |_| {}
+            )
+            .unwrap()
+        );
+        assert_eq!(raw, vec!["seqfile 'light_.seq' already exists, not overwriting"]);
+    }
+
+    #[test]
+    fn check_sequences_skips_single_frames_and_non_sequential_names() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("single_00001.fit"), b"").unwrap();
+        std::fs::write(directory.path().join("plain.fit"), b"").unwrap();
+        let mut raw = Vec::new();
+        assert!(
+            !check_sequences(
+                directory.path(),
+                ".fit",
+                &mut |line| raw.push(line.to_owned()),
+                &mut |_| {}
+            )
+            .unwrap()
+        );
+        assert!(raw.is_empty());
+        assert!(!directory.path().join("single_.seq").exists());
+    }
 }

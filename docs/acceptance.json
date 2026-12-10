@@ -57,13 +57,13 @@
   "compare/format-pgm/imported": {
    "approved_by": "user",
    "check": "pnm-source",
-   "reason": "The pinned P5 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels.",
+   "reason": "The pinned importer reads an uninitialized buffer for 8-bit P5 NetPBM files (import_pnm_to_fits, max_val == UCHAR_MAX): stat/bg report garbage and save writes mostly-zero samples, while BMP/PNG/TIFF decode the same bytes correctly. Rust decodes the source instead; the check independently decodes the fixture and compares it to the imported samples at zero tolerance.",
    "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
   },
   "compare/format-ppm/imported": {
    "approved_by": "user",
    "check": "pnm-source",
-   "reason": "The pinned P6 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels.",
+   "reason": "The pinned importer reads an uninitialized buffer for 8-bit P6 NetPBM files (import_pnm_to_fits, max_val == UCHAR_MAX): stat/bg report garbage and save writes mostly-zero samples, while BMP/PNG/TIFF decode the same bytes correctly. Rust decodes the source instead; the check independently decodes the fixture and compares it to the imported samples at zero tolerance.",
    "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
   },
   "compare/stats-family/histo-byte8": {

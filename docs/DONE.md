@@ -7,7 +7,12 @@
 
 ## 1. 当前自动化验证汇总
 
-- **固定原版 CLI 全套复验（单遍 X-Trans 移植并登记边带差异后）**：**391 项中 380 项通过、11 项经用户批准的差异、0 项失败**。新增 6 项为 X-Trans 去马赛克边带差异（`xtrans-uninitialized-homo-fringe`），详见 [XTRANS-PARITY.md](XTRANS-PARITY.md)。
+- **固定原版 CLI 全量复验（`--suite all --upstream … --camera-fixtures …`）**：**587 项中 575 项通过、12 项经用户批准的差异、0 项失败、0 项 not_run**，`tools/parity_checklist.py` 门禁 `gate_exit=0`、`release_gate=false`（剩余门禁项是尚未实现的命令/参数/GUI 动作，不是对照失败）。
+  - 12 项批准差异：`cli-relative-script-no-fallback`（原版 `GError *` 崩溃 exit 139）、6 项 `xtrans-uninitialized-homo-fringe`、2 项 `denoise-uint16-rgb/{bands,bands_full}`（原版未初始化 `applyRotation`）、`format-pgm`/`format-ppm`（原版 8-bit NetPBM 读未初始化缓冲区）、`stats-family/histo-byte8`（原版 GSL abort）。
+  - 5 个随附英文脚本（含实拍 M20）与 3 个相机样本（KDC/CR2/HEIC）**全部参与并通过**，没有 `not_run`。
+- **`.seq` 侧车文件**：移植 `check_seq()`/`buildseqfile()`/`writeseqfile()`（`src/io/sequence.c`、`src/io/seqfile.c`），`load_sequence()` 缺少描述符时的目录扫描回退已接入全部 `load_sequence` 调用点；描述符逐字节匹配原版（`L -1`、`I` 记录、`Writing sequence file …`/`Sequence found: …` 输出）。5 个随附脚本的 `register`/`stack` 依赖此行为。
+
+- **固定原版 CLI 历史复验（单遍 X-Trans 移植并登记边带差异后）**：**391 项中 380 项通过、11 项经用户批准的差异、0 项失败**。新增 6 项为 X-Trans 去马赛克边带差异（`xtrans-uninitialized-homo-fringe`），详见 [XTRANS-PARITY.md](XTRANS-PARITY.md)。
   - 5 项批准差异：
     1. `compare/cli-relative-script-no-fallback/relative-script-no-fallback`：原版在 `-d` 目录缺相对脚本时因未初始化 `GError *` 崩溃（exit 139），Rust 明确报错退出 1、不回退执行、不写文件。
     2. `compare/format-pgm/imported`：原版 P5 读取在未设置 `naxes` 时可能跳过像素读脏内存，Rust 确定性按源光栅逐像素还原。
@@ -138,10 +143,12 @@
 
 ---
 
-## 6. 已通过对照的随附脚本（5/5，合成与部分实拍）
+## 6. 已通过对照的随附脚本（5/5，合成与实拍）
 
 - [x] `Mono_Preprocessing.ssf`（合成夹具 10 个中间 FITS + 最终 `result.fit` 0 差）。
 - [x] `OSC_Preprocessing.ssf`（合成夹具 + 实拍 M20 12 个中间 FITS + 最终 `result.fit` 0 差）。
 - [x] `OSC_Preprocessing_WithDrizzle.ssf`（合成夹具 + 实拍 M20 全部通过）。
-- [x] `OSC_Extract_Ha.ssf`（合成夹具 + 实拍 M20 15 个中间 FITS + `Ha_result.fit` 0 差）。
-- [x] `OSC_Extract_HaOIII.ssf`（合成夹具 + 实拍 M20 21 个中间 FITS + 双通道最终结果 0 差，双方均在第 79 行 `load OIII_result` 报错退出 1）。
+- [x] `OSC_Extract_Ha.ssf`（合成夹具 9 个中间 FITS + `Ha_result.fit` 0 差）。
+- [x] `OSC_Extract_HaOIII.ssf`（合成夹具 11 个中间 FITS + 双通道最终结果 0 差，双方均在第 79 行 `load OIII_result` 报错退出 1）。
+
+以上 5 个脚本在 `--suite shipped` 中原样执行，最终 16/16 项产物对比全部通过（此前因 CFA 提取命令不写 `.seq` 侧车而在 `register` 处提前失败，现已由 `check_seq` 移植修复）。

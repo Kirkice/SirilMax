@@ -172,6 +172,55 @@ def case_row(group, name, fixture):
             behavior = 'preprocess lights_ -bias=bias -flat=flat'
             if name == 'calibrated_stack':
                 behavior += '; stack pp_lights_ mean w 4 3 -norm=addscale'
+        elif fixture is stack.extra.cfa_fixture:
+            producer = {'CFA': 'command/split_cfa', 'Green': 'command/extract_green',
+                        'Ha': 'command/extract_ha', 'OIII': 'command/extract_haoiii',
+                        'grey': 'command/grey_flat'}
+            if name in ('cfa-log', 'cfa-files'):
+                links = ['command/load', 'command/save', *producer.values()]
+                behavior = ('load CFA FITS; split_cfa, extract_Green, extract_Ha, extract_HaOIII and '
+                            'grey_flat with the pinned Bayer settings; save every product')
+            else:
+                stem = name.removesuffix('.fit')
+                if stem in {case[0] for case in stack.extra.CFA_CASES}:
+                    links = ['command/load', 'command/save']
+                    behavior = f'fixture source {name}'
+                else:
+                    prefix = 'CFA' if stem.startswith('CFA') else stem.split('_')[0]
+                    links = ['command/load', 'command/save', producer[prefix]]
+                    behavior = f'load CFA FITS; produce {name} through {producer[prefix].removeprefix("command/")}'
+            criterion = ('Match the normalised log stream line for line and the product name set; every '
+                         'product FITS must match layout, samples and CFA metadata exactly.')
+        elif fixture is stack.extra.save_fixture:
+            commands = [f'command/{command}' for command in stack.extra.SAVE_COMMANDS]
+            if name in ('save-log', 'save-files'):
+                links = ['command/load', 'command/save', *commands]
+                behavior = 'load FITS; ' + ', '.join(stack.extra.SAVE_COMMANDS) + ' every source'
+            else:
+                command = name.removesuffix(Path(name).suffix).rsplit('_', 1)[1]
+                links = ['command/load', 'command/' + command]
+                behavior = f'load FITS; write {name} through {command}'
+            criterion = ('Match the normalised log stream line for line and the product name set; BMP and '
+                         'NetPBM byte for byte, PNG/JPEG/TIFF on decoded samples and tags.')
+        elif fixture is stack.extra.seqcfa_fixture:
+            producer = {'CFA': 'command/seqsplit_cfa', 'G': 'command/seqextract_green',
+                        'H': 'command/seqextract_ha', 'Ha': 'command/seqextract_haoiii',
+                        'OIII': 'command/seqextract_haoiii'}
+            if name in ('seqcfa-log', 'seqcfa-files'):
+                links = sorted(set(producer.values()))
+                behavior = ('seqsplit_cfa, seqextract_Green, seqextract_Ha (-prefix=) and '
+                            'seqextract_HaOIII on uint16 and float32 CFA sequences')
+            else:
+                prefix = name.split('_')[0] if not name.startswith('CFA_') else 'CFA'
+                links = [producer[prefix]]
+                behavior = f'produce {name} through {producer[prefix].removeprefix("command/")}'
+            criterion = ('Match the deterministic log emission points (saved file names and filter pattern) as a '
+                         'multiset and every product FITS layout, samples and CFA metadata exactly; products of '
+                         'the extract commands are numbered by source frame.')
+        elif fixture is stack.extra.seqcfa_error_fixture:
+            links = ['command/seqsplit_cfa']
+            behavior = 'seqsplit_cfa on a three-layer sequence'
+            criterion = "Exit 1; diagnostic contains 'Siril cannot split CFA channel'; no output."
         else:
             links += ['command/stack', 'command/set16bits' if name in stack.FORCED else 'command/set32bits']
             behavior = 'stack lights_ ' + (stack.METHODS | stack.FORCED)[name]
@@ -244,7 +293,9 @@ def build(inventory, manifest, results, reference=None):
     cases = []
     declared = set()
     for group, fixture, _, labels in stack.suites_for('all'):
-        for name in labels:
+        # Product-level comparisons (`cfa-*`, `save-*`, `seqcfa-*`) are added by
+        # the harness per produced file, so every reported name is declared here.
+        for name in list(labels) + sorted(set(results.get(group, {})) - set(labels)):
             declared.add((group, name))
             row = case_row(group, name, fixture)
             if evidence := results.get(group, {}).get(name):

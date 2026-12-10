@@ -241,6 +241,9 @@ impl Session {
                 break;
             }
             if let Err(error) = self.dispatch(command, args, &mut log, script) {
+                if std::env::var_os("SIRIL_MAX_DEBUG_ERRORS").is_some() {
+                    eprintln!("debug: {command}: {error:?}");
+                }
                 // `parse_line()` replaces the blanks with NULs in place, so the
                 // C message shows only the first word of the failing line.
                 let shown = line.split_ascii_whitespace().next().unwrap_or(line);
@@ -586,7 +589,7 @@ impl Session {
                 log(Message::Log(&format!("Usable memory for stacking changed to {ratio}")));
             }
             ("setref", [sequence, image_number]) => {
-                let path = input_sequence(self.directory.join(sequence));
+                let path = input_sequence(self.directory.join(sequence), &self.fits_ext, &mut log);
                 let mut seq = Sequence::open(&path)?;
                 let n = image_number.parse::<i64>().unwrap_or(0) - 1;
                 if n < 0 || n >= seq.frames().len() as i64 {
@@ -618,7 +621,7 @@ impl Session {
                 }));
             }
             ("mirrorx" | "mirrory" | "rotatepi", _) => {
-                let image = self.geometry_image()?;
+                let image = self.geometry_image().map_err(|e| logged(e, &mut log))?;
                 match command {
                     "mirrorx" => image.flip_axes(false, true)?,
                     "mirrory" => image.flip_axes(true, false)?,
@@ -628,24 +631,25 @@ impl Session {
             ("crop", args) => {
                 let selection = self.selection;
                 let image = self.geometry_image()?;
-                let [x, y, w, h] = match args {
-                    [] => selection.ok_or_else(|| {
-                        invalid("Crop: select a region or provide x, y, width, height")
-                    })?,
-                    [x, y, w, h] => {
-                        let parse = |s: &str| {
-                            s.parse::<u32>()
-                                .map_err(|_| invalid("invalid crop coordinates or size"))
-                        };
-                        [parse(x)?, parse(y)?, parse(w)?, parse(h)?]
+                let message = "Crop: select a region or provide x, y, width, height";
+                if let Some([x, y, w, h]) = selection {
+                    if let Err(error) = image.crop_top_left(x, y, w, h) {
+                        log(Message::Log(&error.to_string()));
+                        return Err(error);
                     }
-                    _ => {
-                        return Err(invalid(
-                            "Crop: select a region or provide x, y, width, height",
-                        ));
+                } else if let [x, y, w, h] = args {
+                    // `process_crop()` parses with `g_ascii_strtoull()`, so a
+                    // malformed word becomes zero rather than an error.
+                    let word = |value: &str| parse_unsigned(value) as u32;
+                    let [x, y, w, h] = [word(x), word(y), word(w), word(h)];
+                    if let Err(error) = image.crop_top_left(x, y, w, h) {
+                        log(Message::Log(&error.to_string()));
+                        return Err(error);
                     }
-                };
-                image.crop_top_left(x, y, w, h)?;
+                } else {
+                    log(Message::Log(message));
+                    return Err(invalid(message));
+                }
                 self.selection = None;
             }
             ("boxselect", args) => {
@@ -803,8 +807,10 @@ impl Session {
                 self.selection = None;
             }
             ("fmedian", [kernel, amount, ..]) => {
-                let image = self.geometry_image()?;
-                image.median_filter(kernel.parse().unwrap_or(0), amount.parse().unwrap_or(0.0))?;
+                let image = self.geometry_image().map_err(|e| logged(e, &mut log))?;
+                image
+                    .median_filter(kernel.parse().unwrap_or(0), amount.parse().unwrap_or(0.0))
+                    .map_err(|e| logged(e, &mut log))?;
             }
             ("fixbanding", [amount, sigma, ..]) => {
                 let force_16bit = self.force_16bit;
@@ -820,8 +826,10 @@ impl Session {
                 )?;
             }
             ("rmgreen", [mode, ..]) => {
-                self.geometry_image()?
-                    .remove_green(mode.parse().unwrap_or(0), 0., true)?;
+                self.geometry_image()
+                    .map_err(|e| logged(e, &mut log))?
+                    .remove_green(mode.parse().unwrap_or(0), 0., true)
+                    .map_err(|e| logged(e, &mut log))?;
             }
             ("offset", [level]) => {
                 let value = level
@@ -895,13 +903,24 @@ impl Session {
                 log(Message::Log(&format!("Conversion succeeded, {count} file(s) created")));
             }
             ("register", [sequence, tail @ ..]) => self.register(sequence, tail, &mut log)?,
-            ("seqextract_ha" | "seqextract_haoiii", [name, args @ ..]) => {
-                let dual = command == "seqextract_haoiii";
-                let mut prefix = "Ha_";
-                if !dual {
+            (
+                "seqextract_ha" | "seqextract_haoiii" | "seqextract_green" | "seqsplit_cfa",
+                [name, args @ ..],
+            ) => {
+                let (mode, mut prefix) = match command {
+                    "seqextract_green" => (crate::cfa::ExtractMode::Green, "Green_"),
+                    "seqsplit_cfa" => (crate::cfa::ExtractMode::SplitCfa, "CFA_"),
+                    "seqextract_haoiii" => (crate::cfa::ExtractMode::HaOiii, "Ha_"),
+                    _ => (crate::cfa::ExtractMode::Ha, "Ha_"),
+                };
+                // `process_seq_extractHaOIII()` parses no option at all.
+                if command != "seqextract_haoiii" {
                     for arg in args {
                         if let Some(value) = arg.strip_prefix("-prefix=") {
                             if value.is_empty() {
+                                log(Message::Log(&format!(
+                                    "Missing argument to {arg}, aborting."
+                                )));
                                 return Err(invalid(format!(
                                     "Missing argument to {arg}, aborting."
                                 )));
@@ -910,13 +929,21 @@ impl Session {
                         }
                     }
                 }
-                let path = input_sequence(self.directory.join(name));
+                let path = input_sequence(self.directory.join(name), &self.fits_ext, &mut log);
+                let sequence = Sequence::open(&path)?;
+                if sequence.layers().unwrap_or(1) > 1 {
+                    let message =
+                        "Siril cannot split CFA channel. Make sure your image is in CFA mode.";
+                    log(Message::Log(message));
+                    return Err(invalid(message));
+                }
                 crate::cfa::extract_sequence(
                     &path,
-                    &Sequence::open(&path)?,
+                    &sequence,
                     &self.phase_options(),
+                    mode,
                     prefix,
-                    dual,
+                    &mut log,
                 )?;
             }
             ("stat", []) => {
@@ -1255,7 +1282,7 @@ impl Session {
         args: &[String],
         mut log: impl FnMut(Message),
     ) -> io::Result<()> {
-        let path = input_sequence(self.directory.join(name));
+        let path = input_sequence(self.directory.join(name), &self.fits_ext, &mut log);
         let seq = Sequence::open(&path)?;
         let mut bias = None;
         let mut bias_expr: Option<String> = None;
@@ -1417,7 +1444,7 @@ impl Session {
                 "only the shift model is currently ported with -norot",
             ));
         }
-        let path = input_sequence(self.directory.join(name));
+        let path = input_sequence(self.directory.join(name), &self.fits_ext, &mut log);
         let sequence = Sequence::open(&path)?;
         let options = StarOptions {
             layer: layer.unwrap_or(if sequence.layers() == Some(3) { 1 } else { 0 }),
@@ -1465,7 +1492,7 @@ impl Session {
     }
 
     fn stack(&mut self, name: &str, args: &[String], mut log: impl FnMut(Message)) -> io::Result<()> {
-        let path = input_sequence(self.directory.join(name));
+        let path = input_sequence(self.directory.join(name), &self.fits_ext, &mut log);
         let sequence = Sequence::open(&path)?;
         let (method, mut flags) = match args.split_first() {
             None => (Method::Sum, args),
@@ -1655,6 +1682,41 @@ pub fn default_stack_name(stem: &str) -> String {
     format!("{stem}{separator}stacked.fit")
 }
 
+/// Log an error the way upstream `process_*` functions do before `return 1`.
+fn logged(error: io::Error, log: &mut impl FnMut(Message)) -> io::Error {
+    log(Message::Log(&error.to_string()));
+    error
+}
+
+/// `g_ascii_strtoull(word, NULL, 10)`: leading decimal digits, zero otherwise.
+fn parse_unsigned(value: &str) -> u64 {
+    let digits: String = value
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if digits.is_empty() {
+        // `strtoull()` reports zero when the word holds no digits at all.
+        return 0;
+    }
+    digits.parse().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unsigned;
+
+    #[test]
+    fn parse_unsigned_follows_strtoull_for_malformed_words() {
+        assert_eq!(parse_unsigned("2"), 2);
+        assert_eq!(parse_unsigned("  17abc"), 17);
+        assert_eq!(parse_unsigned("abc"), 0);
+        assert_eq!(parse_unsigned("-5"), 0);
+        assert_eq!(parse_unsigned(""), 0);
+        assert_eq!(parse_unsigned("99999999999999999999"), u64::MAX);
+    }
+}
+
 fn with_suffix(mut path: PathBuf, suffix: &str) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     if !name.to_ascii_lowercase().ends_with(suffix) {
@@ -1663,7 +1725,7 @@ fn with_suffix(mut path: PathBuf, suffix: &str) -> PathBuf {
     path
 }
 
-fn input_sequence(path: PathBuf) -> PathBuf {
+fn input_sequence(path: PathBuf, fits_ext: &str, log: &mut impl FnMut(Message)) -> PathBuf {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ser"))
@@ -1686,6 +1748,49 @@ fn input_sequence(path: PathBuf) -> PathBuf {
         if numbered.is_file() {
             return numbered;
         }
+    }
+    // `load_sequence()` falls back to `check_seq(FALSE)`, which scans the
+    // working directory and creates the missing descriptor.
+    if let Some(directory) = direct.parent() {
+        let directory = if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        };
+        let lines = std::cell::RefCell::new(Vec::new());
+        let created = {
+            let mut raw = |line: &str| lines.borrow_mut().push((false, line.to_owned()));
+            let mut logged = |line: &str| lines.borrow_mut().push((true, line.to_owned()));
+            crate::sequence::check_sequences(directory, fits_ext, &mut raw, &mut logged)
+                .unwrap_or(false)
+        };
+        let mut lines = lines.into_inner();
+        if !created {
+            let name = direct
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            lines.push((true, format!("No sequence `{name}' found.")));
+        }
+        for (is_log, line) in &lines {
+            log(if *is_log {
+                Message::Log(line)
+            } else {
+                Message::Raw(line)
+            });
+        }
+        if direct.is_file() {
+            return direct;
+        }
+        if let Some(stem) = direct.file_stem().and_then(|stem| stem.to_str())
+            && !stem.ends_with(['_', '-'])
+        {
+            let numbered = direct.with_file_name(format!("{stem}_.seq"));
+            if numbered.is_file() {
+                return numbered;
+            }
+        }
+        return direct;
     }
     direct
 }

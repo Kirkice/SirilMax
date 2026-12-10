@@ -362,6 +362,71 @@ def cfa_fixture(path, write_fit):
     (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
+SEQCFA_CASES = (
+    # name, bitpix, width, height, extra cards
+    ('uint16', 16, 18, 14, [('BAYERPAT', "'RGGB'")]),
+    ('float32', -32, 17, 13, [('BAYERPAT', "'GRBG'")]),
+)
+
+SEQCFA_COMMANDS = ('seqsplit_cfa', 'seqextract_Green', 'seqextract_Ha', 'seqextract_HaOIII')
+
+
+def seqcfa_fixture(path, write_fit):
+    """CFA sequences for `seqsplit_cfa` and the `seqextract_*` command family.
+
+    The products are named after the *source* frame numbers for the extraction
+    commands and after the output index for `seqsplit_cfa`, so both frames of
+    every case are included and the two numbering schemes are exercised at once.
+    """
+    rng = random.Random(20240702)
+    lines = ['requires 0.99.11']
+    for name, bitpix, width, height, extra in SEQCFA_CASES:
+        scale = 1.0 / 65535.0 if bitpix < 0 else 1.0
+        for frame in (1, 2):
+            values = []
+            for y in range(height):
+                for x in range(width):
+                    v = 5000 + (x * 53 + y * 137 + frame * 29) % 1200 + rng.randrange(0, 7)
+                    if (x % 2, y % 2) == (0, 1):
+                        v = v * 1.05
+                    values.append(max(0.0, min(65535.0, v)) * scale)
+            cards = [('SIMPLE', 'T'), ('BITPIX', str(bitpix)), ('NAXIS', '2'),
+                     ('NAXIS1', str(width)), ('NAXIS2', str(height)),
+                     ('XPIXSZ', '3.8'), ('YPIXSZ', '3.8'), ('XBINNING', '1'),
+                     ('YBINNING', '1'), ('OBJECT', f"'CFA sequence {name}'")]
+            if bitpix == 16:
+                cards.extend([('BSCALE', '1'), ('BZERO', '32768')])
+            cards.extend(extra)
+            write_fit(path / f'{name}_cfa_{frame:05}.fit', cards, _stats_pixels(bitpix, values))
+        (path / f'{name}_cfa_.seq').write_text(
+            f"S '{name}_cfa_' 1 2 2 5 0 3\nL 1\nI 1 1\nI 2 1\n", encoding='utf-8')
+        lines.extend([
+            f'seqsplit_cfa {name}_cfa_',
+            f'seqextract_Green {name}_cfa_ -prefix=G_{name}_',
+            f'seqextract_Ha {name}_cfa_ -prefix=H_{name}_',
+            f'seqextract_HaOIII {name}_cfa_',
+        ])
+    (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def seqcfa_error_fixture(path, write_fit):
+    """A three-layer sequence: the CFA commands must refuse it."""
+    width, height = 6, 5
+    planes = [[(x * 31 + y * 17 + channel * 101) % 4096 for y in range(height) for x in range(width)]
+              for channel in range(3)]
+    cards = [('SIMPLE', 'T'), ('BITPIX', '16'), ('NAXIS', '3'), ('NAXIS1', str(width)),
+             ('NAXIS2', str(height)), ('BSCALE', '1'), ('BZERO', '32768')]
+    cards.insert(5, ('NAXIS3', '3'))
+    for frame in (1, 2):
+        pixels = struct.pack(f'>{len(planes[0]) * 3}h',
+                             *[v + frame - 32768 for plane in planes for v in plane])
+        write_fit(path / f'rgb_cfa_{frame:05}.fit', cards, pixels)
+    (path / 'rgb_cfa_.seq').write_text(
+        "S 'rgb_cfa_' 1 2 2 5 0 3\nL 3\nI 1 1\nI 2 1\n", encoding='utf-8')
+    (path / 'stack.ssf').write_text(
+        'requires 0.99.11\nseqsplit_cfa rgb_cfa_\n', encoding='utf-8')
+
+
 SAVE_COMMANDS = ('savebmp', 'savepng', 'savejpg', 'savetif', 'savetif8', 'savetif32', 'savepnm')
 
 

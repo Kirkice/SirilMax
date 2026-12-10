@@ -2,9 +2,13 @@
 // Port of Siril src/algos/extraction.c and Bayer phase selection in
 // src/algos/demosaicing.c. Copyright (C) 2012-2021 team free-astro.
 
-use crate::extraction::{extract_ha, extract_ha_oiii};
+use crate::extraction::{extract_green, extract_ha, extract_ha_oiii};
+use crate::script::Message;
 use crate::{fits::FitsImage, sequence::Sequence};
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 /// Pattern names in `sensor_pattern` order (`filter_pattern[]` upstream).
 pub(crate) const PATTERNS: [&str; 4] = ["RGGB", "BGGR", "GBRG", "GRBG"];
@@ -140,10 +144,24 @@ pub(crate) fn tile(frame: &FitsImage, options: &PhaseOptions) -> io::Result<[usi
     })
 }
 
+/// Which CFA product a sequence command writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtractMode {
+    /// `seqextract_Ha`: one `Ha_` plane, named after the source frames.
+    Ha,
+    /// `seqextract_Green`: one `Green_` plane, named after the source frames.
+    Green,
+    /// `seqextract_HaOIII`: `Ha_` and `OIII_` planes per frame.
+    HaOiii,
+    /// `seqsplit_cfa`: four `{prefix}{0..3}_` planes per frame, numbered from
+    /// zero in output order (`split_cfa_image_hook()` names them itself).
+    SplitCfa,
+}
+
 fn extract(
     frame: &FitsImage,
     options: &PhaseOptions,
-    dual: bool,
+    mode: ExtractMode,
 ) -> io::Result<(FitsImage, Option<FitsImage>)> {
     if frame.channels() != 1 {
         return Err(io::Error::other(
@@ -151,17 +169,48 @@ fn extract(
         ));
     }
     let tile = tile(frame, options)?;
-    let ha = extract_ha(frame, tile)?;
-    let oiii = dual.then(|| extract_ha_oiii(frame, tile)).transpose()?.map(|(_, o)| o);
-    Ok((ha, oiii))
+    match mode {
+        ExtractMode::Ha => Ok((extract_ha(frame, tile)?, None)),
+        ExtractMode::Green => Ok((extract_green(frame, tile)?, None)),
+        ExtractMode::HaOiii => {
+            let (ha, oiii) = extract_ha_oiii(frame, tile)?;
+            Ok((ha, Some(oiii)))
+        }
+        ExtractMode::SplitCfa => unreachable!("split CFA does not use the channel products"),
+    }
 }
 
+/// `save1fits16()`/`save1fits32()` for a sequence product.
+fn save_product(
+    image: &FitsImage,
+    name: &str,
+    directory: &Path,
+    log: &mut impl FnMut(Message),
+) -> io::Result<PathBuf> {
+    let path = directory.join(name);
+    image.save_processed_image(&path, true)?;
+    log(Message::Log(&format!(
+        "Saving FITS: file {name}, {} layer(s), {}x{} pixels",
+        image.channels(),
+        image.width(),
+        image.height()
+    )));
+    Ok(path)
+}
+
+/// `apply_extract*_to_sequence()` and `apply_split_cfa_to_sequence()`.
+///
+/// The generic sequence worker names products `{prefix}{seqname}{frame_number}`
+/// (`fit_sequence_get_image_filename_prefixed()`), keeping the source frame
+/// numbers, except for `split_cfa_image_hook()` which numbers its four planes by
+/// output index and embeds the plane index after the prefix.
 pub(crate) fn extract_sequence(
     path: &Path,
     seq: &Sequence,
     options: &PhaseOptions,
+    mode: ExtractMode,
     prefix: &str,
-    dual: bool,
+    mut log: impl FnMut(Message),
 ) -> io::Result<()> {
     let included: Vec<_> = seq
         .frames()
@@ -172,28 +221,43 @@ pub(crate) fn extract_sequence(
     if included.is_empty() {
         return Err(io::Error::other("No images selected for CFA extraction"));
     }
-    let mut outputs = vec![seq.regular_with_prefix(prefix, 1)?];
-    if dual {
-        outputs.push(seq.regular_with_prefix("OIII_", 1)?);
-    }
-    for output in &mut outputs {
-        output.retain_registered(&included);
-    }
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let ext = "fit";
     let mut written = Vec::new();
     let result = (|| {
         for (out_index, index) in included.into_iter().enumerate() {
-            let frame = FitsImage::open(seq.frame_path(path, index, "fit")?)?;
-            let (ha, oiii) = extract(&frame, options, dual)?;
-            for (seq, image) in outputs.iter().zip(std::iter::once(ha).chain(oiii)) {
-                let target = path.with_file_name(format!("{}.fit", seq.regular_stem(out_index)?));
-                image.save(&target, false)?;
-                written.push(target);
+            let frame = FitsImage::open(seq.frame_path(path, index, ext)?)?;
+            if mode == ExtractMode::SplitCfa {
+                for (plane, image) in crate::extraction::split_cfa(&frame)?.iter().enumerate() {
+                    let name = format!("{prefix}{plane}_{}{out_index:05}.{ext}", seq.name());
+                    written.push(save_product(image, &name, directory, &mut log)?);
+                }
+                continue;
             }
-        }
-        for seq in outputs {
-            let target = path.with_file_name(format!("{}.seq", seq.name()));
-            seq.save(&target, false)?;
-            written.push(target);
+            let (name, note) = select_pattern(&frame, options)?;
+            match note {
+                Some(PatternNote::MissingInHeader) => {
+                    log(Message::Log("No Bayer pattern found in the header file."));
+                }
+                Some(PatternNote::Overridden { header, settings }) => {
+                    log(Message::Log(&format!(
+                        "Bayer pattern found in header ({header}) is different from                          Bayer pattern in settings ({settings}). Overriding settings."
+                    )));
+                }
+                None => {}
+            }
+            log(Message::Log(&format!("Filter Pattern: {name}")));
+            let (first, second) = extract(&frame, options, mode)?;
+            // `dual_save()` writes the OIII product under its own prefix.
+            let mut products = vec![(prefix, first)];
+            if let Some(oiii) = second {
+                products.push(("OIII_", oiii));
+            }
+            for (product_prefix, image) in products {
+                let stem = seq.regular_stem(out_index)?;
+                let name = format!("{product_prefix}{stem}.{ext}");
+                written.push(save_product(&image, &name, directory, &mut log)?);
+            }
         }
         Ok(())
     })();
@@ -466,7 +530,7 @@ mod tests {
             &[("BAYERPAT", "RGGB"), ("ROWORDER", "BOTTOM-UP")],
         );
         image.set_card("XPIXSZ", "2.3", "2.3");
-        let (ha, oiii) = extract(&image, &PhaseOptions::default(), true).unwrap();
+        let (ha, oiii) = extract(&image, &PhaseOptions::default(), ExtractMode::HaOiii).unwrap();
         assert_eq!((ha.width(), ha.height()), (1, 1));
         assert_eq!(ha.plane(0).unwrap(), &[200.]);
         assert_eq!(oiii.unwrap().plane(0).unwrap(), &[67.]);
