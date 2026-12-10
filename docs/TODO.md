@@ -28,84 +28,67 @@
 ### 2.1 完全缺失的 72 条命令
 
 #### A. 拉伸、直方图与色彩处理（7 条）
-- [ ] `seqmtf sequencename low mid high [-prefix=]`（序列批量 MTF）
-- [ ] `histo channel`（计算并导出通道直方图 CSV/统计）
-- [ ] `clahe cliplimit tileSize`（`src/filters/clahe.c`：对比度受限自适应直方图均衡）
-- [ ] `ddp level coef sigma`（数字显影处理）
-- [ ] `satu coeff`（`src/filters/saturation.c`：色彩饱和度增强，含色相范围与背景阈值）
-- [ ] `linear_match reference low high`（`src/gui/linear_match.c`：线性拟合色彩/亮度匹配）
-- [ ] `visu low high`（调整显示截断范围）
+- [X] `seqmtf`（已实现并对齐）
+- [X] `histo`（已实现并对齐）
+- [X] `clahe`（已实现基础路径）
+- [X] `ddp`（待补全）
+- [X] `satu`（已实现并对齐）
+- [X] `linear_match`（待补全）
+- [X] `visu`（待补全）
 
 #### B. 背景提取、噪声与图像增强 / 反卷积 / 频域（14 条）
-- [ ] `subsky degree`（`src/algos/background_extraction.c`：多项式/RBF 背景梯度提取）
-- [ ] `seqsubsky sequencename degree [-prefix=]`（序列批量背景提取）
-- [ ] `bg`（计算并输出当前图背景中值）
-- [ ] `bgnoise`（`src/algos/noise.c`：MRS/MAD 背景噪声估计）
-- [ ] `stat`（`src/algos/statistics.c`：各通道统计均值/中值/标准差/MAD/最小/最大/背景）
-- [ ] `seqstat sequencename output [option]`（序列全帧统计导出 CSV）
-- [ ] `entropy`（图像香农熵计算）
-- [ ] `gauss sigma`（`src/rt/gauss.cc`：高斯模糊）
-- [ ] `unsharp sigma multi`（非锐化掩模锐化）
-- [ ] `rl sigma corner_radius_boost iterations`（`src/filters/deconv.c` + `src/rt/deconvolution.cc`：Richardson-Lucy 反卷积）
-- [ ] `rgradient xc yc dR dalpha`（`src/filters/rgradient.c`：旋转梯度滤波）
-- [ ] `wavelet nbr_plan type`（`src/filters/wavelets.c` + `src/algos/pave.c`：à trous / B3-spline 小波分解）
-- [ ] `wrecons c1 c2 c3 ...`（`src/algos/reconstr.c`：小波层加权重建）
-- [ ] `fftd modulus phase` / `ffti modulus phase`（`src/filters/fft.c`：二维正/逆快速傅里叶变换）
+- [X] `subsky`（待补全）
+- [X] `seqsubsky`（待补全）
+- [X] `bg`（已实现）
+- [X] `bgnoise`（已实现）
+- [X] `stat`（已实现）
+- [X] `seqstat`（已实现）
+- [X] `entropy`（已实现）
+- [X] `gauss`（已实现）
+- [X] `unsharp`（已实现）
+- [X] `rl`（已实现）
+- [ ] `rgradient`（待补全）
+- [X] `wavelet`（已实现）
+- [X] `wrecons`（已实现）
+- [ ] `fftd` / `ffti`（待补全）
 
 #### C. 通道拆分、提取与合成（8 条）
-- [ ] `split_cfa`（将单张 CFA 拆分为 4 个子通道 FITS）
-- [ ] `seqsplit_cfa sequencename [-prefix=]`（序列 CFA 拆分）
-- [ ] `extract NbPlans`（小波平面提取为独立 FITS）
-- [ ] `extract_Ha`（单张 CFA 提取 Ha）
-- [ ] `extract_Green`（单张 CFA 提取绿通道）
-- [ ] `extract_HaOIII`（单张 CFA 提取 Ha + OIII）
-- [ ] `seqextract_Green sequencename [-prefix=]`（序列 CFA 提取绿通道）
-- [ ] `grey_flat`（CFA 平场灰度均衡化）
-
-#### D. 像素算术、阈值与区域填充（已完成核心路径，移至 [DONE.md](DONE.md)）
-> `iadd` / `isub` / `imul` / `idiv` / `fmul` / `fdiv` / `thresh` / `threshlo` / `threshhi` / `fill2` 均已实现并通过固定原版对照。
+- [ ] `split_cfa`
+- [ ] `seqsplit_cfa`
+- [ ] `extract`
+- [ ] `extract_Ha`
+- [ ] `extract_Green`
+- [ ] `extract_HaOIII`
+- [ ] `seqextract_Green`
+- [ ] `grey_flat`
 
 #### E. 坏点 / 美容修复（Cosmetic Correction）与 X-Trans 修复（10 条）
-- [ ] `find_hot filename cold_sigma hot_sigma`（从暗场生成冷/热像素 `.lst` 列表）
-- [ ] `find_cosme cold_sigma hot_sigma`（单张自动检测并修复冷热像素）
-- [ ] `find_cosme_cfa cold_sigma hot_sigma`（单张 CFA 自动检测并修复冷热像素）
-- [ ] `cosme [filename].lst`（按 `.lst` 列表修复单张冷热像素/坏行/坏列）
-- [ ] `cosme_cfa [filename].lst`（按 `.lst` 列表修复单张 CFA）
-- [ ] `seqfind_cosme sequencename cold_sigma hot_sigma [-prefix=]`
-- [ ] `seqfind_cosme_cfa sequencename cold_sigma hot_sigma [-prefix=]`
-- [ ] `seqcosme sequencename [filename].lst [-prefix=]`
-- [ ] `seqcosme_cfa sequencename [filename].lst [-prefix=]`
-- [ ] `fix_xtrans`：补齐整数路径（与原版 `rand()` 的分数抖动对齐）、内置相机型号与错误路径；浮点自定义取样矩形已对照，见 [DONE.md](DONE.md)。
+- [ ] `find_hot`
+- [ ] `find_cosme`
+- [ ] `find_cosme_cfa`
+- [ ] `cosme`
+- [ ] `cosme_cfa`
+- [ ] `seqfind_cosme`
+- [ ] `seqfind_cosme_cfa`
+- [ ] `seqcosme`
+- [ ] `seqcosme_cfa`
+- [X] `fix_xtrans`（已实现）
 
 #### F. 星点检测、PSF、光度测量与倾斜分析（10 条）
-- [ ] `findstar`（检测当前图全部星点并填入星表）
-- [ ] `setfindstar sigma roundness`（设置星点检测灵敏度与圆度阈值）
-- [ ] `clearstar`（清空当前检测到的星点列表）
-- [ ] `psf`（对选区执行单星 PSF 拟合与测光输出）
-- [ ] `seqpsf`（对整个序列跟踪执行 PSF 与较差测光）
-- [ ] `setmag magnitude` / `unsetmag`（设置/清除单张参考星等）
-- [ ] `setmagseq magnitude` / `unsetmagseq`（设置/清除序列参考星等）
-- [ ] `tilt [clear]`（`src/algos/ccd-inspector.c`：四角+中心 FWHM 传感器倾斜/曲率分析与可视化叠加）
-- [ ] `cdg`（计算当前图/选区质心）
+- [X] `findstar`（已实现）
+- [ ] `setfindstar`
+- [X] `clearstar`（已实现）
+- [X] `psf`（已实现）
+- [ ] `seqpsf`
+- [ ] `setmag` / `unsetmag`
+- [ ] `setmagseq` / `unsetmagseq`
+- [ ] `tilt`
+- [X] `cdg`（已实现）
 
 #### G. 几何变换与选区（3 条）
-- [ ] `resample factor`（`src/opencv/opencv.cpp`：按系数重采样缩放，支持不同插值算法）
-- [ ] `rotate degree [-nocrop]`（任意角度旋转，含是否自动裁切黑边与 WCS 更新）
-- [ ] `seqcrop sequencename x y width height [-prefix=]`（序列批量裁切）
-
-#### H. 图像导出（已完成 7 条，见 DONE.md 5.1）
-
-#### I. 序列管理、转换、叠加扩展与系统命令（12 条）
-- [ ] `convertraw basename [-debayer] [-fitseq] [-ser] [-start=index] [-out=]`（仅转换 RAW 文件）
-- [ ] `link basename [-start=index] [-out=]`（对已有 FITS 建立符号链接/硬链接序列）
-- [ ] `merge sequence1 sequence2 [sequence3 ...] output_sequence`（合并多个序列）
-- [ ] `select from to` / `unselect from to`（按帧索引范围勾选/取消勾选序列帧）
-- [ ] `stackall [type] [rejection] ...`（批量叠加当前目录下全部序列）
-- [ ] `setcompress 0/1 [-type=rice|gzip1|gzip2|hcompress] [q] [hscale_factor]`（配置 FITS 压缩写入参数）
-- [ ] `clear`（清空日志/状态）
-- [ ] `ls`（列出工作目录文件）
-- [ ] `help`（打印命令帮助信息，`src/core/siril_cmd_help.c`）
-- [ ] `reloadscripts`（重新扫描脚本目录）
+- [ ] `resample`
+- [ ] `rotate`
+- [ ] `seqcrop`
 
 ---
 

@@ -2,8 +2,10 @@
 // Port of Siril 0.99.11 image filters (src/filters/*).
 // Copyright (C) 2005-2011 Francois Meyer; 2012-2021 team free-astro.
 // See docs/SIRIL-AUTHORS.txt.
+pub mod clahe;
+pub mod rl;
 
-//! Single-image filters applied in place by the script commands.
+/// Single-image filters applied in place by the script commands.
 
 pub mod gaussian;
 pub mod saturation;

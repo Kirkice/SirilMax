@@ -273,3 +273,17 @@ fn seqstat_writes_csv_with_frame_statistics() {
     // Frame 2 (30)
     assert!(lines[3].contains("2,30,30,0,0,30,30"));
 }
+
+#[test]
+fn rl_deconvolution_pipeline_smoke_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.fit");
+    // Create a 1x1 32-bit float FITS-like structure (4 bytes)
+    // Note: byte_fits expects 2880 + samples, so this is minimal
+    fs::write(&path, byte_fits(&[0, 0, 0, 64])).unwrap(); // 1.0 in float32
+
+    let mut session = Session::new(dir.path()).unwrap();
+    session.run(format!("load {}\nrl 2.0 1.0 2\n", path.display()).as_bytes(), |_| {}).unwrap();
+    
+    assert!(session.image().is_some());
+}

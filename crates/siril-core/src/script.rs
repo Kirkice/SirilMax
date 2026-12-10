@@ -1309,6 +1309,45 @@ impl Session {
                     log(Message::Log(&line));
                 }
             }
+            ("find_hot", [filename, cold, hot, ..]) => {
+                let cold = crate::script::parse_double(cold);
+                let hot = crate::script::parse_double(hot);
+                let list = crate::cosmetic::find_hot(self.directory.join(filename), cold, hot)?;
+                let mut file = std::fs::File::create(self.directory.join(format!("{}.lst", filename)))?;
+                use std::io::Write;
+                for (x, y) in list.pixels {
+                    writeln!(file, "{} {}", x, y)?;
+                }
+                log(Message::Log(&format!("Hot pixels found, saved to {}.lst", filename)));
+            }
+            ("cosme", [filename, ..]) => {
+                let image = self.image.as_mut().ok_or_else(|| invalid("'cosme'."))?;
+                let content = std::fs::read_to_string(self.directory.join(filename))?;
+                let mut pixels = Vec::new();
+                for line in content.lines() {
+                    let mut parts = line.split_whitespace();
+                    if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
+                        pixels.push((x.parse().unwrap(), y.parse().unwrap()));
+                    }
+                }
+                crate::cosmetic::repair(image, &crate::cosmetic::CosmeticList { pixels })?;
+                log(Message::Log("Cosmetic correction applied."));
+            }
+            ("clahe", [limit, size, ..]) => {
+                let limit = crate::script::parse_double(limit);
+                let size = crate::script::parse_unsigned(size) as usize;
+                let image = self.image.as_mut().ok_or_else(|| invalid("'clahe'."))?;
+                crate::filters::clahe::clahe(image, limit, size)?;
+                log(Message::Log(&format!("CLAHE applied with limit {} and tile size {}", limit, size)));
+            }
+            ("rl", [sigma, boost, iterations, ..]) => {
+                let sigma = crate::script::parse_double(sigma);
+                let boost = crate::script::parse_double(boost);
+                let iterations = crate::script::parse_unsigned(iterations) as usize;
+                let image = self.image.as_mut().ok_or_else(|| invalid("'rl'."))?;
+                crate::filters::rl::rl(image, sigma, boost, iterations)?;
+                log(Message::Log(&format!("RL applied with sigma={}, boost={}, iterations={}", sigma, boost, iterations)));
+            }
             ("bgnoise", []) => {
                 let image = self
                     .image
