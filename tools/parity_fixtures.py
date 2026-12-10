@@ -360,3 +360,46 @@ def cfa_fixture(path, write_fit):
         write_fit(path / f'{name}.fit', cards, _stats_pixels(bitpix, values))
         lines.extend([f'load {name}.fit', *CFA_COMMANDS, 'grey_flat', f'save grey_{name}'])
     (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+SAVE_COMMANDS = ('savebmp', 'savepng', 'savejpg', 'savetif', 'savetif8', 'savetif32', 'savepnm')
+
+
+def save_fixture(path, write_fit):
+    """Sources with a padded BMP row, RGB planes and every source BITPIX."""
+    width, height = 13, 9
+    count = width * height
+    rnd = random.Random(20240618)
+    base = [rnd.randrange(0, 65536) for _ in range(count)]
+    script = ['requires 0.99.11']
+    sources = {
+        # 16-bit mono: an odd width makes the BMP row padding non-zero.
+        'mono16': ('16', 1, [v for v in base]),
+        'rgb16': ('16', 3, [v for v in base] + [(v * 7 + 2101) % 65536 for v in base]
+                  + [(v * 13 + 40009) % 65536 for v in base]),
+        'float32': ('-32', 3, [v / 65535 for v in base]
+                    + [((v * 7 + 2101) % 65536) / 65535 for v in base]
+                    + [((v * 13 + 40009) % 65536) / 65535 for v in base]),
+        # 8-bit mono: BITPIX 8 keeps the byte rescale rules at 1.0.
+        'byte8': ('8', 1, [v % 256 for v in base]),
+    }
+    for name, (bitpix, channels, values) in sources.items():
+        cards = [('SIMPLE', 'T'), ('BITPIX', bitpix), ('NAXIS', '3' if channels == 3 else '2'),
+                 ('NAXIS1', str(width)), ('NAXIS2', str(height)),
+                 ('OBJECT', f"'save fixture {name}'"), ('EXPTIME', '1.5')]
+        if channels == 3:
+            # NAXIS3 follows NAXIS2 in a FITS data description.
+            cards.insert(5, ('NAXIS3', '3'))
+        if bitpix == '16':
+            cards += [('BSCALE', '1'), ('BZERO', '32768')]
+            pixels = struct.pack(f'>{len(values)}h', *(v - 32768 for v in values))
+        elif bitpix == '8':
+            pixels = bytes(values)
+        else:
+            pixels = struct.pack(f'>{len(values)}f', *values)
+        write_fit(path / f'{name}.fit', cards, pixels)
+        script.append(f'load {name}.fit')
+        for command in SAVE_COMMANDS:
+            suffix = ' 87' if command == 'savejpg' else ''
+            script.append(f'{command} {name}_{command}{suffix}')
+    (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')

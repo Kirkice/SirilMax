@@ -711,6 +711,8 @@ def suites_for(suite):
         yield "format-convert-fits", extra.conversion_fixture, (write_fit,), [
             "process/bias_00007", "process/bias_00008", "converted_sum",
         ]
+    if suite in ("save", "all"):
+        yield "save-family", extra.save_fixture, (write_fit,), ["save-log", "save-files"]
     if suite in ("shipped", "all"):
         for name, outputs in extra.SHIPPED.items():
             yield f"shipped-{name}", extra.shipped_fixture, (name,), outputs
@@ -1031,6 +1033,107 @@ def cfa_candidate(directory, candidate):
             "cfa-files": {"candidate": cfa_products(directory)}}
 
 
+SAVE_BYTE_FORMATS = ('.bmp', '.pgm', '.ppm')
+SAVE_FORMATS = SAVE_BYTE_FORMATS + ('.png', '.jpg', '.tif')
+
+
+def save_products(directory):
+    return sorted(path.name for path in directory.iterdir()
+                  if path.is_file() and path.suffix.lower() in SAVE_FORMATS)
+
+
+def decode_png_jpeg(path):
+    from PIL import Image
+
+    with Image.open(path) as image:
+        image.load()
+        return {'mode': image.mode, 'size': list(image.size), 'samples': list(image.tobytes())}
+
+
+TIFF_CODES = {1: 'B', 2: 'c', 3: 'H', 4: 'I', 5: 'I', 6: 'b', 7: 'B', 8: 'h', 9: 'i', 10: 'i', 11: 'f', 12: 'd'}
+
+
+def read_tiff(path):
+    """Minimal baseline TIFF reader: enough for savetif output, no compression."""
+    data = path.read_bytes()
+    order = {'II': '<', 'MM': '>'}[data[:2].decode('ascii')]
+    magic, ifd = struct.unpack_from(order + 'HI', data, 2)
+    if magic != 42:
+        raise ValueError(f'{path.name}: not a baseline TIFF')
+    count = struct.unpack_from(order + 'H', data, ifd)[0]
+    tags = {}
+    for index in range(count):
+        tag, kind, number, value = struct.unpack_from(order + 'HHII', data, ifd + 2 + 12 * index)
+        size = struct.calcsize(TIFF_CODES[kind]) * number
+        if size <= 4:
+            raw = struct.pack(order + 'I', value)[:size]
+        else:
+            raw = data[value:value + size]
+        tags[tag] = struct.unpack(f'{order}{number}{TIFF_CODES[kind]}', raw)
+    width, height = tags[256][0], tags[257][0]
+    samples_per_pixel = tags.get(277, (1,))[0]
+    bits = tags[258]
+    sample_format = tags.get(339, (1,))[0]
+    compression = tags.get(259, (1,))[0]
+    if compression != 1:
+        raise ValueError(f'{path.name}: compressed TIFF is not compared')
+    codes = {1: 'B' if bits[0] == 8 else 'H', 3: 'f'}[sample_format]
+    total = width * height * samples_per_pixel
+    pixels = []
+    for offset, length in zip(tags[273], tags[279]):
+        chunk = data[offset:offset + length]
+        step = struct.calcsize(codes)
+        pixels.extend(struct.unpack(f'{order}{len(chunk) // step}{codes}', chunk))
+    return {'size': [width, height], 'samples_per_pixel': samples_per_pixel,
+            'bits': list(bits), 'sample_format': sample_format,
+            'photometric': tags.get(262, (1,))[0], 'planar': tags.get(284, (1,))[0],
+            'samples': pixels[:total]}
+
+
+def save_comparison(old, new, candidate, reference, prefix):
+    """Compare exported BMP, NetPBM, PNG, JPEG and TIFF files."""
+    candidate_run = stats_invocation(candidate, new, 'stack.ssf')
+    reference_run = stats_invocation(reference, old, 'stack.ssf', reference=True, prefix=prefix)
+    directories = [str(new.resolve()), str(old.resolve())]
+    if prefix:
+        directories += [wsl_path(prefix, new.resolve()), wsl_path(prefix, old.resolve())]
+    reference_lines = normalised_log(reference_run.stdout, directories)
+    candidate_lines = normalised_log(candidate_run.stdout, directories)
+    old_names, new_names = save_products(old), save_products(new)
+    result = {
+        'save-log': {'pass': reference_lines == candidate_lines
+                     and reference_run.returncode == candidate_run.returncode == 0,
+                     'exit_code': [reference_run.returncode, candidate_run.returncode],
+                     'reference': reference_lines, 'candidate': candidate_lines},
+        'save-files': {'pass': old_names == new_names,
+                       'reference': old_names, 'candidate': new_names},
+    }
+    for name in sorted(set(old_names) & set(new_names)):
+        reference_path, candidate_path = old / name, new / name
+        if reference_path.suffix.lower() in SAVE_BYTE_FORMATS:
+            source, other = reference_path.read_bytes(), candidate_path.read_bytes()
+            result[name] = {'pass': source == other,
+                            'reference_sha256': hashlib.sha256(source).hexdigest(),
+                            'candidate_sha256': hashlib.sha256(other).hexdigest(),
+                            'lengths': [len(source), len(other)]}
+        elif reference_path.suffix.lower() == '.tif':
+            # libtiff emits its own IFD layout, so TIFF is compared through an
+            # independent reader that keeps bits, sample format and photometric.
+            source, other = read_tiff(reference_path), read_tiff(candidate_path)
+            result[name] = {'pass': source == other, 'reference': source, 'candidate': other}
+        else:
+            # libpng/zlib and libjpeg-turbo emit container bytes that depend on
+            # their own version, so those formats are compared on decoded pixels.
+            source, other = decode_png_jpeg(reference_path), decode_png_jpeg(candidate_path)
+            result[name] = {'pass': source == other, 'reference': source, 'candidate': other}
+    return result
+
+
+def save_candidate(directory, candidate):
+    return {'save-log': {'candidate': stats_invocation(candidate, directory, 'stack.ssf').stdout},
+            'save-files': {'candidate': save_products(directory)}}
+
+
 TIMING = re.compile(r"^(log: )?(Execution time|Total execution time): .*$")
 EPOCH = re.compile(r"^[0-9]{9,11}: running command ")
 SUPPORTED = "log: Supported file types: "
@@ -1125,7 +1228,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "dark", "geometry", "pixel", "denoise", "registration", "formats", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1215,6 +1318,15 @@ def main():
                         group.update(cfa_comparison(old, new, candidate, reference, prefix))
                     else:
                         group.update(cfa_candidate(new, candidate))
+                    continue
+                if generate is extra.save_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    if reference:
+                        group.update(save_comparison(old, new, candidate, reference, prefix))
+                    else:
+                        group.update(save_candidate(new, candidate))
                     continue
                 if generate is extra.stats_fixture:
                     old = Path(tmp) / (label + "-reference")

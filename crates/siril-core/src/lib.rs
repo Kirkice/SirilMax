@@ -8,6 +8,7 @@ mod cfa;
 pub mod commands;
 pub mod conversion;
 pub mod demosaicing;
+pub mod export;
 pub mod extraction;
 pub mod fits;
 pub mod fitseq;

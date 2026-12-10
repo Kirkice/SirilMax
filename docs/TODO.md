@@ -23,7 +23,7 @@
 
 ## 二、CLI / 脚本命令全量缺口
 
-> 原版 `src/core/command_list.h` 共 **118 条命令**：**72 条完全缺失**，**46 条已实现核心路径**（其中 39 条已由固定原版 CLI 脚本对照覆盖，7 条交互/会话命令已由单元测试覆盖，细节见 [DONE.md](DONE.md)）。
+> 原版 `src/core/command_list.h` 共 **118 条命令**：**65 条完全缺失**，**53 条已实现核心路径**（其中 39 条已由固定原版 CLI 脚本对照覆盖，7 条交互/会话命令已由单元测试覆盖，细节见 [DONE.md](DONE.md)）。
 
 ### 2.1 完全缺失的 72 条命令
 
@@ -93,14 +93,7 @@
 - [ ] `rotate degree [-nocrop]`（任意角度旋转，含是否自动裁切黑边与 WCS 更新）
 - [ ] `seqcrop sequencename x y width height [-prefix=]`（序列批量裁切）
 
-#### H. 其他图像格式导出（7 条）
-- [ ] `savebmp filename`（导出 8-bit BMP）
-- [ ] `savejpg filename [quality]`（导出 JPEG，支持质量参数）
-- [ ] `savepng filename`（导出 8/16-bit PNG）
-- [ ] `savepnm filename`（导出 PGM/PPM）
-- [ ] `savetif filename`（导出 16-bit TIFF）
-- [ ] `savetif8 filename`（导出 8-bit TIFF）
-- [ ] `savetif32 filename`（导出 32-bit 浮点 TIFF）
+#### H. 图像导出（已完成 7 条，见 DONE.md 5.1）
 
 #### I. 序列管理、转换、叠加扩展与系统命令（12 条）
 - [ ] `convertraw basename [-debayer] [-fitseq] [-ser] [-start=index] [-out=]`（仅转换 RAW 文件）

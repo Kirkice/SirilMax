@@ -409,6 +409,78 @@ impl Session {
                 };
                 Self::save_fits(image, &name, &target, &mut log)?;
             }
+            ("savebmp" | "savepnm" | "savepng" | "savetif" | "savetif8" | "savetif32" | "savejpg",
+                [name, rest @ ..]) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid("This command cannot be applied on a sequence."))?;
+                // `process_savejpg()` reads the quality only as a third word and
+                // keeps 100 when the argument is missing or out of range.
+                let quality = match (command, rest) {
+                    ("savejpg", []) => 100,
+                    ("savejpg", [quality]) => quality
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|value| (1..=100).contains(value))
+                        .unwrap_or(100),
+                    (_, []) => 0,
+                    _ => return Err(invalid("Wrong parameters.")),
+                };
+                // Every writer but NetPBM appends its extension unconditionally.
+                let names = match command {
+                    "savebmp" => (format!("{name}.bmp"), "bmp"),
+                    "savepng" => (format!("{name}.png"), "png"),
+                    "savejpg" => (format!("{name}.jpg"), "jpg"),
+                    "savetif" => (format!("{name}.tif"), "tif"),
+                    "savetif8" => (format!("{name}.tif"), "tif"),
+                    "savetif32" => (format!("{name}.tif"), "tif"),
+                    _ => (name.to_owned(), "pnm"),
+                };
+                let requested = self.directory.join(&names.0);
+                match command {
+                    "savebmp" => crate::export::save_bmp(&requested, image)?,
+                    "savepng" => crate::export::save_png(
+                        &requested,
+                        image,
+                        if image.bitpix() == 8 { 1 } else { 2 },
+                        image.channels() == 3,
+                    )?,
+                    "savejpg" => crate::export::save_jpeg(&requested, image, quality)?,
+                    "savetif8" => crate::export::save_tiff(&requested, image, 8)?,
+                    "savetif32" => crate::export::save_tiff(&requested, image, 32)?,
+                    "savetif" => crate::export::save_tiff(&requested, image, 16)?,
+                    _ => {}
+                }
+                let saved = if command == "savepnm" {
+                    // `saveNetPBM()` may have appended `.pgm` or `.ppm`.
+                    let (_path, suffix) = crate::export::save_netpbm(&requested, image)?;
+                    format!("{name}{suffix}")
+                } else {
+                    names.0
+                };
+                let size = format!(
+                    "{} layer(s), {}x{} pixels",
+                    image.channels(),
+                    image.width(),
+                    image.height()
+                );
+                match command {
+                    "savebmp" => log(Message::Log(&format!("Saving BMP: file {saved}, {size}"))),
+                    "savepnm" => log(Message::Log(&format!("Saving NetPBM: file {saved}, {size}"))),
+                    "savepng" => log(Message::Log(&format!("Saving PNG: file {saved}, {size}"))),
+                    "savejpg" => log(Message::Log(&format!(
+                        "Saving JPG: file {saved}, quality={quality}%, {size}"
+                    ))),
+                    "savetif8" => {
+                        log(Message::Log(&format!("Saving TIFF: 8-bit file {saved}, {size}")))
+                    }
+                    "savetif32" => {
+                        log(Message::Log(&format!("Saving TIFF: 32-bit file {saved}, {size}")))
+                    }
+                    _ => log(Message::Log(&format!("Saving TIFF: 16-bit file {saved}, {size}"))),
+                }
+            }
             ("split_cfa", []) => {
                 let image = self
                     .image

@@ -34,13 +34,14 @@
 
 ## 3. 已实现的 CLI / 脚本命令（47/118，非完整验收）
 
-> 其中 41 条有通过的固定原版 CLI 夹具，其余 6 条（`addmax`、`boxselect`、`new`、`setext`、`setmem`、`setref`）有 Rust 测试。子参数、边界或容器缺口仍见 [TODO.md](TODO.md)。
+> 其中 48 条有通过的固定原版 CLI 夹具，其余 5 条（`addmax`、`boxselect`、`new`、`setmem`、`setref`）另有 Rust 单元测试；`setext` 已并入 CLI 导出族对照。子参数、边界或容器缺口仍见 [TODO.md](TODO.md)。
 
 ### 3.1 会话与基础 I/O（13 条）
 - [x] `requires`：版本要求检查。
 - [x] `cd`：切换当前工作目录。
 - [x] `load`：加载单张图像（FITS/BMP/PNG/TIFF/JPEG/PGM/PPM/PIC 及可选 RAW/HEIF）。
 - [x] `save`：保存单张未压缩主 HDU FITS（保留源位深、缩放与原始元数据卡片，联动 `setext`）。
+- [x] `savebmp` / `savepng` / `savejpg` / `savetif` / `savetif8` / `savetif32` / `savepnm`：单张图像导出（`src/io/image_formats_internal.c` 与 `image_formats_libraries.c` 逐行移植，`crates/siril-core/src/export.rs`），已由 `save` 对照族 30/30 通过（4 类源 × 7 格式 + 日志 + 文件清单）。
 - [x] `close`：关闭当前图像并清空选区。
 - [x] `set16bits` / `set32bits`：切换输出 FITS 精度。
 - [x] `setext`：切换默认 FITS 输出扩展名（`.fit`/`.fits`/`.fts`）。
@@ -124,6 +125,16 @@
   - `Denoise`：Median（核大小 3–15、迭代 1–10、调制 1% 步进）、SCNR（4 模式、亮度保持、强度）、Banding（强度、Sigma、高光保护开关、水平/垂直方向）、`Apply`、`Undo last filter`（单步撤销）。
   - `Plot`：基础统计数据展示。
 - [x] **GPUI 自动化交互测试**：默认工作台与 `--classic-ui` 均通过模拟点击 `Open → Denoise → Median → Apply → Save As → Undo → Save As` 磁盘像素逐通道比对。
+
+---
+
+## 5.1 已实现的光栅导出（逐字节/逐样本对照）
+
+- [x] **BMP**：24 位 BGR、单色复制三通道、`padsize` 填充字节为字面 `'0'`；上游把 `datasize` 写进水平分辨率槽、图像大小留 0 的怪癖也照抄（`byte diff = 0`）。
+- [x] **PNG**：8 位截断、16 位大端（由编码器完成 `png_set_swap` 等价交换），`I;16` / `RGB` 模式与上游一致。
+- [x] **JPEG**：`libjpeg-turbo-rs` 压缩，色彩 4:2:0 / 单色 4:4:4，质量参数解析（缺省 100、越界回退 100、多余参数报错）与上游相同。
+- [x] **TIFF**：8/16/32 位、`MINISBLACK`/`RGB`、`SampleFormat` 整数/浮点、16 位与 32 位整型的归一化规则；`libtiff` 的 IFD 布局不同，因此对照解码后的样本与标签（含 `BitsPerSample` 单值内联）。
+- [x] **NetPBM**：`P5`/`P6`、`# CREATOR : SIRIL` 注释、16 位大端、行序翻转；`savepnm` 依通道数追加 `.pgm`/`.ppm` 并原样记录到日志。
 
 ---
 
