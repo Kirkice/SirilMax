@@ -727,6 +727,29 @@ impl Session {
                 let img = self.geometry_image()?;
                 crate::filters::saturation::enhance_saturation(img, coeff, 0.0, 360.0, 1.0)?;
             }
+            ("gauss", [sigma, ..]) => {
+                let sigma = parse_double(sigma);
+                self.geometry_image()?;
+                if sigma > 0.0 {
+                    log(Message::Log("Unsharp: processing..."));
+                    let started = std::time::Instant::now();
+                    let image = self.geometry_image()?;
+                    crate::filters::gaussian::unsharp(image, sigma, 0.0)?;
+                    show_time_msg(&mut log, "Execution time", started.elapsed());
+                }
+            }
+            ("unsharp", [sigma, amount, ..]) => {
+                let sigma = parse_double(sigma);
+                let amount = parse_double(amount);
+                self.geometry_image()?;
+                if sigma > 0.0 {
+                    log(Message::Log("Unsharp: processing..."));
+                    let started = std::time::Instant::now();
+                    let image = self.geometry_image()?;
+                    crate::filters::gaussian::unsharp(image, sigma, amount)?;
+                    show_time_msg(&mut log, "Execution time", started.elapsed());
+                }
+            }
             ("wavelet", [plans, wave_type, ..]) => {
                 let plans = parse_unsigned(plans) as usize;
                 let wave_type = parse_unsigned(wave_type) as i32;

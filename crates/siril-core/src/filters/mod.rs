@@ -5,6 +5,7 @@
 
 //! Single-image filters applied in place by the script commands.
 
+pub mod gaussian;
 pub mod saturation;
 
 use crate::fits::FitsImage;

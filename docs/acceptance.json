@@ -84,6 +84,7 @@
   "command/convert",
   "command/crop",
   "command/exit",
+  "command/gauss",
   "command/load",
   "command/fill",
   "command/fixbanding",
@@ -97,12 +98,16 @@
   "command/register",
   "command/requires",
   "command/rotatepi",
+  "command/satu",
   "command/save",
   "command/seqextract_ha",
   "command/seqextract_haoiii",
   "command/set16bits",
   "command/set32bits",
-  "command/stack"
+  "command/stack",
+  "command/unsharp",
+  "command/wavelet",
+  "command/wrecons"
  ],
  "requirements": [
   {

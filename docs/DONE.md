@@ -7,8 +7,8 @@
 
 ## 1. 当前自动化验证汇总
 
-- **固定原版 CLI 全量复验（`--suite all --upstream … --camera-fixtures …`）**：**587 项中 575 项通过、12 项经用户批准的差异、0 项失败、0 项 not_run**，`tools/parity_checklist.py` 门禁 `gate_exit=0`、`release_gate=false`（剩余门禁项是尚未实现的命令/参数/GUI 动作，不是对照失败）。
-  - 12 项批准差异：`cli-relative-script-no-fallback`（原版 `GError *` 崩溃 exit 139）、6 项 `xtrans-uninitialized-homo-fringe`、2 项 `denoise-uint16-rgb/{bands,bands_full}`（原版未初始化 `applyRotation`）、`format-pgm`/`format-ppm`（原版 8-bit NetPBM 读未初始化缓冲区）、`stats-family/histo-byte8`（原版 GSL abort）。
+- **固定原版 CLI 全量复验（`--suite all --upstream … --camera-fixtures …`）**：**634 项中 623 项通过、11 项经用户批准的差异、0 项失败、0 项 not_run**，`tools/parity_checklist.py` 门禁 `gate_exit=0`、`release_gate=false`（剩余门禁项是尚未实现的命令/参数/GUI 动作，不是对照失败）。
+  - 11 项批准差异：`cli-relative-script-no-fallback`（原版 `GError *` 崩溃 exit 139）、6 项 `xtrans-uninitialized-homo-fringe`、2 项 `denoise-uint16-rgb/{bands,bands_full}`（原版未初始化 `applyRotation`）、`format-pgm`/`format-ppm`（原版 8-bit NetPBM 读未初始化缓冲区）、`stats-family/histo-byte8`（原版 GSL abort）。
   - 5 个随附英文脚本（含实拍 M20）与 3 个相机样本（KDC/CR2/HEIC）**全部参与并通过**，没有 `not_run`。
 - **`.seq` 侧车文件**：移植 `check_seq()`/`buildseqfile()`/`writeseqfile()`（`src/io/sequence.c`、`src/io/seqfile.c`），`load_sequence()` 缺少描述符时的目录扫描回退已接入全部 `load_sequence` 调用点；描述符逐字节匹配原版（`L -1`、`I` 记录、`Writing sequence file …`/`Sequence found: …` 输出）。5 个随附脚本的 `register`/`stack` 依赖此行为。
 
@@ -102,6 +102,10 @@
 - [x] `fmedian`：中值滤波（奇数核 3–15、调制系数；核心 API 亦支持 1–10 次交替缓冲迭代）。
 - [x] `rmgreen`：SCNR 去绿噪声（4 种模式、RGB↔Lab 亮度保持）。
 - [x] `fixbanding`：水平/垂直条带校正（高光保护与非高光保护双路径，CLI 固定水平+高光保护）。
+- [x] `gauss`：高斯模糊。逐位复刻 OpenCV 4.5.1 `GaussianBlur`：16 位走定点 `hlineSmoothONa_yzy_a`/`vlineSmoothONa_yzy_a`（`_mm256_add_epi16` 环绕配对、4 个相位、`ufixedpoint32` 累加），float 走 `RowVec_32f`/`SymmColumnVec_32f`（FMA 累加 + `S[k]+S[-k]` 先配对），核系数由 `getGaussianKernelFixedPoint_ED` 的误差反馈算法生成。原版对照 mono16/RGB16/float32 × `gauss 0.8/1.0/2.5` 共 18 项 **0 像素差**。
+- [x] `unsharp`：反锐化掩模。`cvUnsharpFilter` 先 `GaussianBlur` 再 `in*(1+amount) + out*(-amount)`；CV_32F 该表达式绑定到 `addWeighted` 的 `add_weighted_loop_d`，实际是把两个操作数升为 double 算 `fma(src, 1+amount, fma(blur, -amount, 0))` 再降回 float（double-FMA 与 float-FMA 相差 1 ulp，必须照抄）。原版对照 `unsharp 1.0 0.5`、`2.0 -0.7`、`3.0 1.2` 全 0 差，整个 `gauss` 家族 20/20 通过。
+- [x] `satu`：饱和度增强（`enhance_saturation`，HSL 色彩空间、背景级别取绿通道），原版对照 11/11 全通过。
+- [x] `wavelet` / `wrecons`：小波分解与重建（含小波平面文件 440 字节 LE 头 + `plans*lines*columns` 个 `f32` 的字节布局），原版对照 16/16 全通过。
 
 ---
 

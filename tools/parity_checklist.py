@@ -233,6 +233,19 @@ def case_row(group, name, fixture):
                 behavior = f'produce {name} through satu'
             criterion = ('Match the normalised log stream line for line and the product name set; every '
                          'satu product FITS must match layout, samples and OBJECT exactly.')
+        elif fixture is stack.extra.gauss_fixture:
+            if name in ('gauss-log', 'gauss-files'):
+                links = ['command/load', 'command/gauss', 'command/unsharp', 'command/save']
+                behavior = ('load FITS; gauss 1.0 / 0.8 / 2.5 and unsharp 1.0 0.5 / 2.0 -0.7 / '
+                            '3.0 1.2 on uint16 mono, uint16 RGB and float32 images')
+            else:
+                command = 'gauss' if name.rsplit('_', 1)[1].startswith(('g08', 'g10', 'g25')) else 'unsharp'
+                links = ['command/load', f'command/{command}', 'command/save']
+                behavior = f'produce {name} through {command}'
+            criterion = ('Match the normalised log stream line for line and the product name set; every '
+                         'gauss/unsharp product FITS must match layout, samples and OBJECT exactly, which '
+                         'pins the fixed-point 16-bit kernel and the float32 separable kernels down to the '
+                         'last count and the round-half-to-even blend.')
         elif fixture is stack.extra.seqcfa_fixture:
             producer = {'CFA': 'command/seqsplit_cfa', 'G': 'command/seqextract_green',
                         'H': 'command/seqextract_ha', 'Ha': 'command/seqextract_haoiii',

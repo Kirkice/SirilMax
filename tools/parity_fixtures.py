@@ -572,3 +572,66 @@ def satu_fixture(path, write_fit):
         for coeff, tag in ((0.8, 'p80'), (-0.6, 'm60'), (2.5, 'p250')):
             script += [f'load {name}.fit', f'satu {coeff}', f'save {stem}_{tag}']
     (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')
+
+
+GAUSS_CASES = (
+    # name, bitpix, channels
+    ('gauss-mono16', 16, 1),
+    ('gauss-rgb16', 16, 3),
+    ('gauss-float32', -32, 3),
+)
+
+GAUSS_COMMANDS = (
+    ('g10', 'gauss 1.0'),
+    ('g08', 'gauss 0.8'),
+    ('g25', 'gauss 2.5'),
+    ('u105', 'unsharp 1.0 0.5'),
+    ('u2m', 'unsharp 2.0 -0.7'),
+    ('u3', 'unsharp 3.0 1.2'),
+)
+
+
+def gauss_fixture(path, write_fit):
+    """Sources for `gauss`/`unsharp`.
+
+    The frames mix an impulse, flat plateaus and noise so that both the kernel
+    taps and the reflect-101 borders matter, and the sizes are wide enough for
+    every kernel of the fixture (up to 25 taps on `gauss 3.0`/`unsharp 3.0`).
+    """
+    width, height = 41, 27
+    for name, bitpix, channels in GAUSS_CASES:
+        rng = random.Random(20240817 + channels + (0 if bitpix > 0 else 7))
+        values = []
+        for channel in range(channels):
+            for y in range(height):
+                for x in range(width):
+                    if (x, y) == (width // 2, height // 2):
+                        value = 65535
+                    elif 8 <= x < 14 and 6 <= y < 10:
+                        value = 42000 + 1000 * channel
+                    elif x < 4 or y < 3:
+                        value = 300 + 40 * channel
+                    else:
+                        value = rng.randrange(0, 65536)
+                    values.append(value)
+        if bitpix < 0:
+            values = [value / 65535.0 for value in values]
+        cards = [('SIMPLE', 'T'), ('BITPIX', str(bitpix)),
+                 ('NAXIS', '3' if channels > 1 else '2'),
+                 ('NAXIS1', str(width)), ('NAXIS2', str(height)),
+                 ('OBJECT', f"'gauss fixture {name}'")]
+        if channels > 1:
+            cards.insert(5, ('NAXIS3', '3'))
+        if bitpix == 16:
+            cards += [('BSCALE', '1'), ('BZERO', '32768')]
+            pixels = struct.pack(f'>{len(values)}h', *(value - 32768 for value in values))
+        else:
+            pixels = struct.pack(f'>{len(values)}f', *values)
+        write_fit(path / f'{name}.fit', cards, pixels)
+
+    script = ['requires 0.99.11']
+    for name, _, _ in GAUSS_CASES:
+        stem = name.replace('-', '_')
+        for tag, command in GAUSS_COMMANDS:
+            script += [f'load {name}.fit', command, f'save {stem}_{tag}']
+    (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')

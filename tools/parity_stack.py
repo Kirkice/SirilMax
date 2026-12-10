@@ -696,6 +696,8 @@ def suites_for(suite):
         yield "wavelet-family", extra.wavelet_fixture, (write_fit,), ["wavelet-log", "wavelet-files"]
     if suite in ("satu", "all"):
         yield "satu-family", extra.satu_fixture, (write_fit,), ["satu-log", "satu-files"]
+    if suite in ("gauss", "all"):
+        yield "gauss-family", extra.gauss_fixture, (write_fit,), ["gauss-log", "gauss-files"]
     if suite in ("registration", "all"):
         for method in REGISTRATION_METHODS:
             yield f"registration-{method}", registration_fixture, (method,), registration_cases(method)
@@ -1225,6 +1227,19 @@ def satu_candidate(directory, candidate):
     return family_candidate(directory, candidate, SATU_SOURCES, 'satu-log', 'satu-files')
 
 
+GAUSS_SOURCES = tuple(f'{name}.fit' for name, _, _ in extra.GAUSS_CASES)
+
+
+def gauss_comparison(old, new, candidate, reference, prefix):
+    """Compare the `gauss`/`unsharp` products sample by sample."""
+    return family_comparison(old, new, candidate, reference, prefix, GAUSS_SOURCES,
+                             'gauss-log', 'gauss-files')
+
+
+def gauss_candidate(directory, candidate):
+    return family_candidate(directory, candidate, GAUSS_SOURCES, 'gauss-log', 'gauss-files')
+
+
 TIMING = re.compile(r"^(log: )?(Execution time|Total execution time): .*$")
 EPOCH = re.compile(r"^[0-9]{9,11}: running command ")
 SUPPORTED = "log: Supported file types: "
@@ -1319,7 +1334,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "satu", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "satu", "gauss", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1448,6 +1463,15 @@ def main():
                         group.update(satu_comparison(old, new, candidate, reference, prefix))
                     else:
                         group.update(satu_candidate(new, candidate))
+                    continue
+                if generate is extra.gauss_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    if reference:
+                        group.update(gauss_comparison(old, new, candidate, reference, prefix))
+                    else:
+                        group.update(gauss_candidate(new, candidate))
                     continue
                 if generate is extra.stats_fixture:
                     old = Path(tmp) / (label + "-reference")
