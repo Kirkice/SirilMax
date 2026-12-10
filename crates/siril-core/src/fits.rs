@@ -616,6 +616,33 @@ impl FitsImage {
         Ok(if self.bitpix == 8 { 255 } else { 65535 })
     }
 
+    /// Test-only constructor for images whose samples are already decoded.
+    #[cfg(test)]
+    pub(crate) fn with_samples(
+        bitpix: i32,
+        width: u32,
+        height: u32,
+        channels: usize,
+        samples: Vec<f64>,
+    ) -> Self {
+        let mut image = Self {
+            width,
+            height,
+            channels,
+            bitpix,
+            header: BTreeMap::new(),
+            cards: Vec::new(),
+            scale: 1.0,
+            zero: 0.0,
+            blank: None,
+            has_extensions: false,
+            min_max: (0.0, 0.0),
+            samples,
+        };
+        image.refresh_range();
+        image
+    }
+
     pub(crate) fn refresh_range(&mut self) {
         self.min_max = self
             .samples

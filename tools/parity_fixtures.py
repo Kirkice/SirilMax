@@ -524,3 +524,51 @@ def wavelet_fixture(path, write_fit):
     for name, plans in (('mono16', 3), ('rgb16', 2), ('float32', 2)):
         script += [f'cd {name}', f'load ../{name}.fit', f'extract {plans}', 'cd ..']
     (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')
+
+
+SATU_CASES = (
+    # name, bitpix, channels
+    ('satu-mono16', 16, 1),
+    ('satu-rgb16', 16, 3),
+    ('satu-float32', -32, 3),
+)
+
+
+def satu_fixture(path, write_fit):
+    """Sources for `satu`, the HSL saturation filter.
+
+    The hues are spread over the whole wheel so the `h_min`/`h_max` window and
+    the `h_min > h_max` red case both matter, and every case has pixels both
+    above and below the `median + sigma` background level.
+    """
+    width, height = 23, 17
+    for name, bitpix, channels in SATU_CASES:
+        rng = random.Random(20240711 + channels)
+        values = []
+        for channel in range(channels):
+            for index in range(width * height):
+                # Three bands of lightness and a rotating hue mix.
+                base = (index * (37 + 11 * channel) + 4000 * channel) % 65536
+                value = base // 5 + rng.randrange(0, 9000)
+                values.append(min(value, 65535))
+        if bitpix < 0:
+            values = [value / 65535.0 for value in values]
+        cards = [('SIMPLE', 'T'), ('BITPIX', str(bitpix)),
+                 ('NAXIS', '3' if channels > 1 else '2'),
+                 ('NAXIS1', str(width)), ('NAXIS2', str(height)),
+                 ('OBJECT', f"'satu fixture {name}'")]
+        if channels > 1:
+            cards.insert(5, ('NAXIS3', '3'))
+        if bitpix == 16:
+            cards += [('BSCALE', '1'), ('BZERO', '32768')]
+            pixels = struct.pack(f'>{len(values)}h', *(value - 32768 for value in values))
+        else:
+            pixels = struct.pack(f'>{len(values)}f', *values)
+        write_fit(path / f'{name}.fit', cards, pixels)
+
+    script = ['requires 0.99.11']
+    for name, _, _ in SATU_CASES:
+        stem = name.replace('-', '_')
+        for coeff, tag in ((0.8, 'p80'), (-0.6, 'm60'), (2.5, 'p250')):
+            script += [f'load {name}.fit', f'satu {coeff}', f'save {stem}_{tag}']
+    (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')

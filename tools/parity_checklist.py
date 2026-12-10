@@ -223,6 +223,16 @@ def case_row(group, name, fixture):
             criterion = ('Match the normalised log stream line for line and the product name set; every '
                          'product FITS (transform planes, reconstructed planes and extracted layers) must '
                          'match layout, samples and OBJECT/EXPTIME exactly.')
+        elif fixture is stack.extra.satu_fixture:
+            if name in ('satu-log', 'satu-files'):
+                links = ['command/load', 'command/satu', 'command/save']
+                behavior = ('load FITS; satu with +0.8, -0.6 and 2.5 on uint16 mono, uint16 RGB '
+                            'and float32 images')
+            else:
+                links = ['command/load', 'command/satu', 'command/save']
+                behavior = f'produce {name} through satu'
+            criterion = ('Match the normalised log stream line for line and the product name set; every '
+                         'satu product FITS must match layout, samples and OBJECT exactly.')
         elif fixture is stack.extra.seqcfa_fixture:
             producer = {'CFA': 'command/seqsplit_cfa', 'G': 'command/seqextract_green',
                         'H': 'command/seqextract_ha', 'Ha': 'command/seqextract_haoiii',

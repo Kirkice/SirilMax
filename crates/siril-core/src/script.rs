@@ -722,6 +722,11 @@ impl Session {
                 let hi = hi.parse::<f32>().unwrap_or(0.0);
                 self.geometry_image()?.mtf_stretch(lo, mid, hi)?;
             }
+            ("satu", [coeff, ..]) => {
+                let coeff = parse_double(coeff);
+                let img = self.geometry_image()?;
+                crate::filters::saturation::enhance_saturation(img, coeff, 0.0, 360.0, 1.0)?;
+            }
             ("wavelet", [plans, wave_type, ..]) => {
                 let plans = parse_unsigned(plans) as usize;
                 let wave_type = parse_unsigned(wave_type) as i32;
@@ -1913,6 +1918,47 @@ fn logged(error: io::Error, log: &mut impl FnMut(Message)) -> io::Error {
     error
 }
 
+/// `g_ascii_strtod(word, NULL)`: the longest valid prefix, zero otherwise.
+fn parse_double(value: &str) -> f64 {
+    let value = value.trim_start();
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return 0.0;
+    }
+    let mut end = i;
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exponent = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        // A dangling `e` is not part of the number.
+        if j > exponent {
+            end = j;
+        }
+    }
+    value[..end].parse().unwrap_or(0.0)
+}
+
 /// `g_ascii_strtoull(word, NULL, 10)`: leading decimal digits, zero otherwise.
 fn parse_unsigned(value: &str) -> u64 {
     let digits: String = value
@@ -1929,7 +1975,7 @@ fn parse_unsigned(value: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_unsigned;
+    use super::{parse_double, parse_unsigned};
 
     #[test]
     fn parse_unsigned_follows_strtoull_for_malformed_words() {
@@ -1939,6 +1985,17 @@ mod tests {
         assert_eq!(parse_unsigned("-5"), 0);
         assert_eq!(parse_unsigned(""), 0);
         assert_eq!(parse_unsigned("99999999999999999999"), u64::MAX);
+    }
+
+    #[test]
+    fn parse_double_follows_strtod_for_malformed_words() {
+        assert_eq!(parse_double("1.5"), 1.5);
+        assert_eq!(parse_double("  -2.25e2abc"), -225.0);
+        assert_eq!(parse_double("+0.5."), 0.5);
+        assert_eq!(parse_double("3e"), 3.0);
+        assert_eq!(parse_double("abc"), 0.0);
+        assert_eq!(parse_double(""), 0.0);
+        assert_eq!(parse_double("."), 0.0);
     }
 }
 

@@ -694,6 +694,8 @@ def suites_for(suite):
         yield "cfa-family", extra.cfa_fixture, (write_fit,), ["cfa-log", "cfa-files"]
     if suite in ("wavelet", "all"):
         yield "wavelet-family", extra.wavelet_fixture, (write_fit,), ["wavelet-log", "wavelet-files"]
+    if suite in ("satu", "all"):
+        yield "satu-family", extra.satu_fixture, (write_fit,), ["satu-log", "satu-files"]
     if suite in ("registration", "all"):
         for method in REGISTRATION_METHODS:
             yield f"registration-{method}", registration_fixture, (method,), registration_cases(method)
@@ -1163,16 +1165,14 @@ def save_candidate(directory, candidate):
             'save-files': {'candidate': save_products(directory)}}
 
 
-WAVELET_SOURCES = ('mono16.fit', 'rgb16.fit', 'float32.fit')
-
-
-def wavelet_products(directory):
+def family_products(directory, sources):
+    """Every product of a single-image family run, sources excluded."""
     return sorted(path.relative_to(directory).as_posix() for path in directory.rglob('*.fit')
-                  if path.name not in WAVELET_SOURCES)
+                  if path.name not in sources)
 
 
-def wavelet_comparison(old, new, candidate, reference, prefix):
-    """Compare the `wavelet`/`extract`/`wrecons` products sample by sample."""
+def family_comparison(old, new, candidate, reference, prefix, sources, log_key, files_key):
+    """Compare a single-image command family: log, file set, then samples."""
     candidate_run = stats_invocation(candidate, new, 'stack.ssf')
     reference_run = stats_invocation(reference, old, 'stack.ssf', reference=True, prefix=prefix)
     directories = [str(new.resolve()), str(old.resolve())]
@@ -1180,23 +1180,49 @@ def wavelet_comparison(old, new, candidate, reference, prefix):
         directories += [wsl_path(prefix, new.resolve()), wsl_path(prefix, old.resolve())]
     reference_lines = normalised_log(reference_run.stdout, directories)
     candidate_lines = normalised_log(candidate_run.stdout, directories)
-    old_names, new_names = wavelet_products(old), wavelet_products(new)
+    old_names, new_names = family_products(old, sources), family_products(new, sources)
     result = {
-        'wavelet-log': {'pass': reference_lines == candidate_lines
-                        and reference_run.returncode == candidate_run.returncode == 0,
-                        'exit_code': [reference_run.returncode, candidate_run.returncode],
-                        'reference': reference_lines, 'candidate': candidate_lines},
-        'wavelet-files': {'pass': old_names == new_names,
-                          'reference': old_names, 'candidate': new_names},
+        log_key: {'pass': reference_lines == candidate_lines
+                  and reference_run.returncode == candidate_run.returncode == 0,
+                  'exit_code': [reference_run.returncode, candidate_run.returncode],
+                  'reference': reference_lines, 'candidate': candidate_lines},
+        files_key: {'pass': old_names == new_names,
+                    'reference': old_names, 'candidate': new_names},
     }
     for name in sorted(set(old_names) & set(new_names)):
         result[name] = compare(read_fit(old / name), read_fit(new / name))
     return result
 
 
+def family_candidate(directory, candidate, sources, log_key, files_key):
+    return {log_key: {'candidate': stats_invocation(candidate, directory, 'stack.ssf').stdout},
+            files_key: {'candidate': family_products(directory, sources)}}
+
+
+WAVELET_SOURCES = ('mono16.fit', 'rgb16.fit', 'float32.fit')
+
+
+def wavelet_comparison(old, new, candidate, reference, prefix):
+    """Compare the `wavelet`/`extract`/`wrecons` products sample by sample."""
+    return family_comparison(old, new, candidate, reference, prefix, WAVELET_SOURCES,
+                             'wavelet-log', 'wavelet-files')
+
+
 def wavelet_candidate(directory, candidate):
-    return {'wavelet-log': {'candidate': stats_invocation(candidate, directory, 'stack.ssf').stdout},
-            'wavelet-files': {'candidate': wavelet_products(directory)}}
+    return family_candidate(directory, candidate, WAVELET_SOURCES, 'wavelet-log', 'wavelet-files')
+
+
+SATU_SOURCES = tuple(f'{name}.fit' for name, _, _ in extra.SATU_CASES)
+
+
+def satu_comparison(old, new, candidate, reference, prefix):
+    """Compare the `satu` products sample by sample."""
+    return family_comparison(old, new, candidate, reference, prefix, SATU_SOURCES,
+                             'satu-log', 'satu-files')
+
+
+def satu_candidate(directory, candidate):
+    return family_candidate(directory, candidate, SATU_SOURCES, 'satu-log', 'satu-files')
 
 
 TIMING = re.compile(r"^(log: )?(Execution time|Total execution time): .*$")
@@ -1293,7 +1319,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "satu", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1413,6 +1439,15 @@ def main():
                         group.update(wavelet_comparison(old, new, candidate, reference, prefix))
                     else:
                         group.update(wavelet_candidate(new, candidate))
+                    continue
+                if generate is extra.satu_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    if reference:
+                        group.update(satu_comparison(old, new, candidate, reference, prefix))
+                    else:
+                        group.update(satu_candidate(new, candidate))
                     continue
                 if generate is extra.stats_fixture:
                     old = Path(tmp) / (label + "-reference")
