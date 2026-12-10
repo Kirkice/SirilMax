@@ -8,6 +8,7 @@ mod cfa;
 pub mod colors;
 pub mod commands;
 pub mod conversion;
+pub mod cosmetic;
 pub mod demosaicing;
 pub mod export;
 pub mod extraction;

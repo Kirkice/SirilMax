@@ -112,6 +112,7 @@ pub struct Session {
     fits_ext: String,
     max_threads: usize,
     memory_ratio: f64,
+    stars: Vec<crate::stars::Star>,
 }
 
 impl Session {
@@ -152,6 +153,7 @@ impl Session {
                 .map(|n| n.get())
                 .unwrap_or(1),
             memory_ratio: 0.9,
+            stars: Vec::new(),
         })
     }
 
@@ -1155,7 +1157,6 @@ impl Session {
                 )?;
                 log(Message::Log(&format!("Conversion succeeded, {count} file(s) created")));
             }
-            ("register", [sequence, tail @ ..]) => self.register(sequence, tail, &mut log)?,
             (
                 "seqextract_ha" | "seqextract_haoiii" | "seqextract_green" | "seqsplit_cfa",
                 [name, args @ ..],
@@ -1230,6 +1231,53 @@ impl Session {
                     log(Message::Log(&line));
                 }
             }
+            ("seqstat", [sequencename, output_path, ..]) => {
+                let sequence_path = input_sequence(self.directory.join(sequencename), &self.fits_ext, &mut log);
+                let sequence = crate::sequence::Sequence::open(&sequence_path)?;
+                let mut file = std::fs::File::create(self.directory.join(output_path))?;
+                use std::io::Write;
+                writeln!(file, "Frame,Mean,Median,Sigma,AvgDev,Min,Max")?;
+                
+                for i in 0..sequence.frames().len() {
+                    let frame_path = sequence.frame_path(&sequence_path, i, "fit")?;
+                    let frame = crate::image_io::open(frame_path)?;
+                    let stat = crate::stats::statistics(&frame, 0, None)?;
+                    writeln!(file, "{},{},{},{},{},{},{}", i, stat.mean, stat.median, stat.sigma, stat.avg_dev, stat.min, stat.max)?;
+                }
+                log(Message::Log(&format!("Sequence statistics written to {}", output_path)));
+            }
+            ("findstar", []) => {
+                let image = self.image.as_ref().ok_or_else(|| invalid("'findstar'."))?;
+                let stars = crate::stars::detect(image, 0)?;
+                log(Message::Log(&format!("Found {} stars in image", stars.len())));
+            }
+            ("clearstar", []) => {
+                self.stars = Vec::new();
+                log(Message::Log("Star list cleared"));
+            }
+            ("psf", []) => {
+                let image = self.image.as_ref().ok_or_else(|| invalid("'psf'."))?;
+                if self.stars.is_empty() {
+                    self.stars = crate::stars::detect(image, 0)?;
+                }
+                for star in &self.stars {
+                    let roundness = star.fwhm_y / star.fwhm_x;
+                    log(Message::Log(&format!(
+                        "Star at ({:.1}, {:.1}): FWHM_X={:.2}, FWHM_Y={:.2}, Roundness={:.2}",
+                        star.x, star.y, star.fwhm_x, star.fwhm_y, roundness
+                    )));
+                }
+            }
+            ("save_stars", [path, ..]) => {
+                let mut file = std::fs::File::create(self.directory.join(path))?;
+                use std::io::Write;
+                writeln!(file, "x,y,flux,fwhm_x,fwhm_y")?;
+                for star in &self.stars {
+                    writeln!(file, "{},{},{},{},{}", star.x, star.y, star.flux, star.fwhm_x, star.fwhm_y)?;
+                }
+                log(Message::Log(&format!("Star list exported to {}", path)));
+            }
+            ("register", [sequencename, tail @ ..]) => self.register(sequencename, tail, &mut log)?,
             ("bg", []) => {
                 let image = self
                     .image

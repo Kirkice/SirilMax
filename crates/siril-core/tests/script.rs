@@ -244,3 +244,32 @@ stack pp_sseq rej 3 3 -nonorm -out=out_ser
     }
     assert!((p_f[0] - 810.0 / 65535.0).abs() < 1e-5);
 }
+
+#[test]
+fn seqstat_writes_csv_with_frame_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let frames_dir = dir.path().join("seq");
+    fs::create_dir(&frames_dir).unwrap();
+    
+    // Create 3 frames in a sequence
+    fs::write(frames_dir.join("test_.seq"), "S test_ 1 3 2 0 0 3\nL 1\nI 1 1\nI 2 1\nI 3 0\n").unwrap();
+    fs::write(frames_dir.join("test_1.fit"), byte_fits(&[10, 10, 10, 10])).unwrap();
+    fs::write(frames_dir.join("test_2.fit"), byte_fits(&[20, 20, 20, 20])).unwrap();
+    fs::write(frames_dir.join("test_3.fit"), byte_fits(&[30, 30, 30, 30])).unwrap();
+
+    let mut session = Session::new(dir.path()).unwrap();
+    let csv_path = "stats.csv";
+    let sequence_dir = dir.path().join("seq");
+    session.run(format!("cd {}\nseqstat test_ {}\n", sequence_dir.display(), csv_path).as_bytes(), |_| {}).unwrap();
+
+    
+    let csv_content = fs::read_to_string(frames_dir.join(csv_path)).unwrap();
+    let lines: Vec<&str> = csv_content.lines().collect();
+    assert_eq!(lines[0], "Frame,Mean,Median,Sigma,AvgDev,Min,Max");
+    // Frame 0 (10): Mean 10, Median 10, Sigma 0, AvgDev 0, Min 10, Max 10
+    assert!(lines[1].contains("0,10,10,0,0,10,10"));
+    // Frame 1 (20)
+    assert!(lines[2].contains("1,20,20,0,0,20,20"));
+    // Frame 2 (30)
+    assert!(lines[3].contains("2,30,30,0,0,30,30"));
+}

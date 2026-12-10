@@ -78,6 +78,8 @@ pub struct FitsImage {
     min_max: (f64, f64),
 }
 
+
+
 impl FitsImage {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let file = File::open(path)?;
@@ -89,6 +91,15 @@ impl FitsImage {
         image.has_extensions = length > (header + payload) as u64;
         Ok(image)
     }
+
+    pub fn samples(&self) -> &[f64] {
+        &self.samples
+    }
+
+    pub fn samples_mut(&mut self) -> &mut [f64] {
+        &mut self.samples
+    }
+
 
     pub fn read(mut reader: impl Read) -> io::Result<Self> {
         Self::read_hdu(&mut reader, false)
