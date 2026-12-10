@@ -2,11 +2,15 @@
 
 mod cli_config;
 
-use siril_core::{fits::FitsImage, image_io::import_formats, script::Session};
+use siril_core::{
+    fits::FitsImage,
+    image_io::import_formats,
+    script::{Message, Session},
+};
 use std::{
     ffi::OsString,
     fs::File,
-    io::{self, BufReader},
+    io::{self, Read},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -14,6 +18,7 @@ use std::{
 const USAGE: &str = "Usage: siril-max-cli [-i <configuration>] [-d <directory>] -s <script.ssf | ->\n       siril-max-cli --version | --format\n       siril-max-cli inspect <image.fit>";
 // Match the compatibility version reported by the pinned unstable CLI.
 const VERSION: &str = "siril 0.99.11-5a770750";
+const BANNER_VERSION: &str = "0.99.11";
 
 fn main() -> ExitCode {
     run(std::env::args_os().skip(1))
@@ -66,7 +71,7 @@ fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
-    exit_status(run_script(options))
+    run_script(options)
 }
 
 fn exit_status(result: io::Result<()>) -> ExitCode {
@@ -119,39 +124,130 @@ struct ScriptArgs {
     initfile: Option<PathBuf>,
 }
 
-fn run_script(options: ScriptArgs) -> io::Result<()> {
-    let script = options
-        .script
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
-    let cwd = std::env::current_dir()?;
+fn run_script(options: ScriptArgs) -> ExitCode {
+    let Some(script) = options.script else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Upstream prints the banner and the supported file types before
+    // `checkinitfile()` runs.
+    log_line(&format!("Welcome to siril v{BANNER_VERSION}"));
+    log_line(&format!(
+        "Supported file types: {}",
+        supported_file_types()
+    ));
     // The pinned CLI loads its configuration before changing directories.
-    let config = cli_config::Config::load(options.initfile.map(|path| cwd.join(path)));
-    if let Some(path) = config.loaded {
-        println!("Loading init file: '{}'", path.display());
+    let config = match cli_config::Config::open(options.initfile.map(|path| cwd.join(path))) {
+        Ok(config) => config,
+        Err(_) => {
+            eprintln!("Could not load or create settings file, exiting.");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(path) = &config.loaded {
+        log_line(&format!("Loading init file: '{}'", path.display()));
     }
     let directory = options
         .directory
         .map_or_else(|| cwd.clone(), |path| cwd.join(path));
-    let mut session = Session::with_options(&directory, config.options)?;
-    if script == Path::new("-") {
-        session.run(io::stdin().lock(), |msg| println!("{msg}"))?;
+    let mut session = match Session::with_options(&directory, config.options) {
+        Ok(session) => session,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    log_line(&format!(
+        "Setting CWD (Current Working Directory) to '{}'",
+        session.directory().display()
+    ));
+    let processors = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    log_line(&format!(
+        "Parallel processing enabled: Using {processors} logical {}.",
+        if processors == 1 {
+            "processor"
+        } else {
+            "processors"
+        }
+    ));
+    let mut source = String::new();
+    let opened = if script == Path::new("-") {
+        io::stdin().read_to_string(&mut source)
     } else {
-        // Resolve only after -d, just like Siril's g_file_new_for_path call.
-        let file = File::open(directory.join(&script)).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "File [{}] does not exist (from CWD, use absolute path?)",
-                        script.display()
-                    ),
-                )
-            } else {
-                error
+        match File::open(session.directory().join(&script)) {
+            Ok(mut file) => file.read_to_string(&mut source),
+            Err(_) => {
+                log_line(&format!(
+                    "File [{}] does not exist (from CWD, use absolute path?)",
+                    script.display()
+                ));
+                return ExitCode::FAILURE;
             }
-        })?;
-        session.run(BufReader::new(file), |msg| println!("{msg}"))?;
+        }
+    };
+    if let Err(error) = opened {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
     }
-    println!("Script execution finished successfully.");
-    Ok(())
+    let result = session.run(source.as_bytes(), print_message);
+    // `writeinitfile()` runs at the end of every script, before the caller
+    // restores the working directory and stops the pipe threads.
+    if let Err(error) = config.save() {
+        eprintln!("Error while writing file: {error}");
+    }
+    match result {
+        Ok(()) => {
+            // `main-cli.c` only restores the working directory (and then stops
+            // the pipe threads) when `execute_script()` succeeded.
+            log_line(&format!(
+                "Setting CWD (Current Working Directory) to '{}'",
+                session.directory().display()
+            ));
+            println!("closing pipes");
+            ExitCode::SUCCESS
+        }
+        // The session already logged the failure and the exit trailer.
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn log_line(message: &str) {
+    println!("log: {message}");
+}
+
+fn print_message(message: Message) {
+    match message {
+        Message::Log(text) => log_line(text),
+        Message::Raw(text) => println!("{text}"),
+    }
+}
+
+fn supported_file_types() -> String {
+    let formats = import_formats().map(|(name, _)| name).collect::<Vec<_>>();
+    let mut parts = vec![
+        "BMP images",
+        "PIC images (IRIS)",
+        "PGM and PPM binary images",
+    ];
+    if formats.contains(&"RAW") {
+        parts.push("RAW images");
+    }
+    parts.push("FITS-CFA images");
+    parts.push("SER sequences");
+    parts.push("TIFF images");
+    parts.push("JPG images");
+    parts.push("PNG images");
+    if formats.contains(&"HEIF") {
+        parts.push("HEIF images");
+    }
+    format!("{}.", parts.join(", "))
 }

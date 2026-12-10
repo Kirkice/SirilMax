@@ -35,7 +35,7 @@ fn script_stack_and_save_respect_working_directory_and_filters() {
     fs::write(frames.join("lights_2.fit"), byte_fits(&[3, 8])).unwrap();
     let mut session = Session::new(dir.path()).unwrap();
     let mut logs = vec![];
-    session.run(&b"# synthetic test\r\nrequires 0.99.11\r\ncd 'two frames'\r\nSTACK lights_ sum -filter-included\r\nsave \"another copy\"\r\nclose\r\n"[..], |msg| logs.push(msg.to_owned())).unwrap();
+    session.run(&b"# synthetic test\r\nrequires 0.99.11\r\ncd 'two frames'\r\nSTACK lights_ sum -filter-included\r\nsave \"another copy\"\r\nclose\r\n"[..], |msg| logs.push(msg.text().to_owned())).unwrap();
     assert!(session.image().is_none());
     assert!(logs.iter().any(|line| line == "Integration of 2 images"));
     for name in ["lights_stacked.fit", "another copy.fit"] {
@@ -114,15 +114,21 @@ fn unknown_commands_and_newer_versions_fail_at_their_own_line() {
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::new(dir.path()).unwrap();
     for (script, expected) in [
-        ("# script\nrequires 1.2.0\n", "Error in line 2"),
-        ("# script\n\nnot_a_siril_command\n", "Error in line 3"),
+        ("# script\nrequires 1.2.0\n", "Error in line 2: 'requires'."),
+        ("# script\n\nnot_a_siril_command\n", "Error in line 3: 'not_a_siril_command'."),
         ("cd \"unclosed\n", "unterminated quoted argument"),
     ] {
+        let mut logs = Vec::new();
         let error = session
-            .run(script.as_bytes(), |_| {})
+            .run(script.as_bytes(), |msg| logs.push(msg.text().to_owned()))
             .unwrap_err()
             .to_string();
-        assert!(error.contains(expected), "{error}");
+        assert!(
+            logs.iter()
+                .chain(std::iter::once(&error))
+                .any(|line| line.contains(expected)),
+            "{logs:?} {error}"
+        );
     }
 }
 
@@ -154,7 +160,9 @@ save cropped
 new 3 2 3
 save blank_rgb
 ";
-    session.run(script.as_bytes(), |_| {}).unwrap();
+    for line in script.lines() {
+        session.command_line(line, |_| {}).unwrap();
+    }
 
     let max_img = FitsImage::open(dir.path().join("max_out.fits")).unwrap();
     assert_eq!(max_img.plane(0).unwrap(), &[25.0, 40.0]);

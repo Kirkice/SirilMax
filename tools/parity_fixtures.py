@@ -5,6 +5,7 @@ from array import array
 import hashlib
 import math
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -51,6 +52,64 @@ def osc_stages(name):
             ['bias_stacked', 'pp_flat_00001', 'pp_flat_stacked', 'dark_stacked']
             + [f'{prefix}_{frame:05}' for prefix in prefixes
                for frame in (range(1, 4) if prefix == 'r_Ha_pp_light' else [1])]]
+
+
+def _stats_plane(width, height, rng, scale, zero_ratio=0.0):
+    values = []
+    for y in range(height):
+        for x in range(width):
+            if zero_ratio and rng.random() < zero_ratio:
+                values.append(0.0)
+                continue
+            v = 1000.0 + 40.0 * rng.gauss(0, 1) + 0.8 * x
+            if (x - width // 2) ** 2 + (y - height // 2) ** 2 < 49:
+                v += 40000.0
+            values.append(max(0.0, v * scale))
+    return values
+
+
+def _stats_cards(bitpix, width, height, channels):
+    cards = [('SIMPLE', 'T'), ('BITPIX', str(bitpix)), ('NAXIS', '3' if channels > 1 else '2'),
+             ('NAXIS1', str(width)), ('NAXIS2', str(height))]
+    if channels > 1:
+        cards.append(('NAXIS3', str(channels)))
+    if bitpix == 16:
+        cards.extend([('BSCALE', '1'), ('BZERO', '32768')])
+    return cards
+
+
+def _stats_pixels(bitpix, values):
+    if bitpix == 16:
+        return struct.pack(f'>{len(values)}h', *[int(v) - 32768 for v in values])
+    if bitpix == 8:
+        return struct.pack(f'>{len(values)}B', *[int(v) for v in values])
+    return struct.pack(f'>{len(values)}f', *values)
+
+
+def stats_fixture(path, write_fit):
+    """Images the `stat` command family reports on, plus its scripts."""
+    rng = random.Random(20240607)
+    width, height = 61, 47
+    for name, bitpix, channels, scale, zero in (
+            ('mono16', 16, 1, 1.0, 0.02),
+            ('rgb16', 16, 3, 1.0, 0.0),
+            ('float32', -32, 1, 1.0 / 65535.0, 0.0),
+            ('byte8', 8, 1, 1.0 / 257.0, 0.0)):
+        planes = [_stats_plane(width, height, rng, scale + (0.1 * channel if channels > 1 else 0.0),
+                               zero_ratio=zero)
+                  for channel in range(channels)]
+        values = [min(255.0, v) if bitpix == 8 else v for plane in planes for v in plane]
+        write_fit(path / f'{name}.fit', _stats_cards(bitpix, width, height, channels),
+                  _stats_pixels(bitpix, values))
+    # `histo` aborts the reference on `byte8`, so that case has its own script.
+    script = '\n'.join([
+        'requires 0.99.11', 'load mono16.fit', 'stat', 'bg', 'entropy', 'histo 0', 'cdg',
+        'load rgb16.fit', 'stat', 'bg', 'entropy', 'histo 1', 'histo 2',
+        'load float32.fit', 'stat', 'bg', 'bgnoise', 'entropy', 'histo 0', 'cdg',
+        'load byte8.fit', 'stat', 'bg', 'entropy', 'cdg'])
+    (path / 'stack.ssf').write_text(script + '\n', encoding='utf-8')
+    (path / 'byte8.ssf').write_text(
+        'requires 0.99.11' + '\n' + 'load byte8.fit' + '\n' + 'histo 0' + '\n', encoding='utf-8')
 
 
 def format_fixture(path, extension, variant=None):
@@ -250,3 +309,54 @@ def shipped_fixture(path, name, upstream, write_fit):
                 raw[0::2], raw[1::2] = raw[1::2], raw[0::2]
             write_fit(sub / f'frame_{idx + 1}.fit', cards, bytes(raw))
     (path / 'stack.ssf').write_bytes(script_bytes(upstream, name))
+
+
+CFA_CASES = (
+    # name, bitpix, width, height, extra cards
+    ('rggb', 16, 16, 12, [('BAYERPAT', "'RGGB'")]),
+    ('bggr', 16, 16, 12, [('BAYERPAT', "'BGGR'")]),
+    ('grbg', 16, 16, 12, [('BAYERPAT', "'GRBG'")]),
+    ('gbrg', 16, 16, 12, [('BAYERPAT', "'GBRG'")]),
+    ('bottomup', 16, 16, 12, [('BAYERPAT', "'RGGB'"), ('ROWORDER', "'BOTTOM-UP'")]),
+    ('topdown', 16, 16, 12, [('BAYERPAT', "'RGGB'"), ('ROWORDER', "'TOP-DOWN'")]),
+    ('offsetx', 16, 16, 12, [('BAYERPAT', "'RGGB'"), ('XBAYROFF', '1')]),
+    ('offsety', 16, 16, 12, [('BAYERPAT', "'RGGB'"), ('YBAYROFF', '1')]),
+    ('offsetxy', 16, 16, 12, [('BAYERPAT', "'BGGR'"), ('XBAYROFF', '1'), ('YBAYROFF', '1')]),
+    ('nopattern', 16, 16, 12, []),
+    ('odd', 16, 17, 11, [('BAYERPAT', "'GBRG'")]),
+    ('small', 16, 3, 3, [('BAYERPAT', "'RGGB'")]),
+    ('float', -32, 16, 12, [('BAYERPAT', "'GRBG'")]),
+    ('shortfloat', -32, 9, 7, [('BAYERPAT', "'RGGB'")]),
+)
+
+CFA_COMMANDS = ('split_cfa', 'extract_Green', 'extract_Ha', 'extract_HaOIII')
+
+
+def cfa_fixture(path, write_fit):
+    """CFA acquisitions used by `split_cfa` and the `extract_*`/`grey_flat` set.
+
+    Every case has its own source stem so all outputs of one script run stay
+    distinguishable; the two greens are deliberately unbalanced so `grey_flat`
+    produces coefficients other than one.
+    """
+    rng = random.Random(20240611)
+    lines = ['requires 0.99.11']
+    for name, bitpix, width, height, extra in CFA_CASES:
+        scale = 1.0 / 65535.0 if bitpix < 0 else 1.0
+        values = []
+        for y in range(height):
+            for x in range(width):
+                v = 4000 + (x * 37 + y * 91) % 900 + rng.randrange(0, 9)
+                if (x % 2, y % 2) == (1, 0):
+                    v = v * 1.08
+                values.append(max(0.0, min(65535.0, v)) * scale)
+        cards = [('SIMPLE', 'T'), ('BITPIX', str(bitpix)), ('NAXIS', '2'),
+                 ('NAXIS1', str(width)), ('NAXIS2', str(height)),
+                 ('XPIXSZ', '2.9'), ('YPIXSZ', '2.9'), ('XBINNING', '1'),
+                 ('YBINNING', '1'), ('FILTER', "'Ha'"), ('OBJECT', "'CFA parity grid'")]
+        if bitpix == 16:
+            cards.extend([('BSCALE', '1'), ('BZERO', '32768')])
+        cards.extend(extra)
+        write_fit(path / f'{name}.fit', cards, _stats_pixels(bitpix, values))
+        lines.extend([f'load {name}.fit', *CFA_COMMANDS, 'grey_flat', f'save grey_{name}'])
+    (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='utf-8')

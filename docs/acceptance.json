@@ -1,179 +1,207 @@
 {
-  "partly_implemented": [
-    "flag/directory", "flag/script", "flag/version", "flag/format", "flag/initfile",
-    "command/cd", "command/close", "command/convert", "command/crop", "command/exit", "command/load",
-    "command/fill", "command/fixbanding", "command/fmedian", "command/rmgreen", "command/mirrorx", "command/mirrory", "command/nozero", "command/offset",
-    "command/preprocess", "command/register",
-    "command/requires", "command/rotatepi", "command/save", "command/seqextract_ha",
-    "command/seqextract_haoiii", "command/set16bits",
-    "command/set32bits", "command/stack"
-  ],
-  "approved_deviations": {
-    "compare/cli-relative-script-no-fallback/relative-script-no-fallback": {
-      "approved_by": "user",
-      "check": "missing-relative-script",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "The pinned WSL CLI crashes when the relative script is absent from -d. Accept exit 1 with the missing-file diagnostic, no fallback execution, and no new files."
-    },
-    "compare/format-pgm/imported": {
-      "approved_by": "user",
-      "check": "pnm-source",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "The pinned P5 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels."
-    },
-    "compare/format-ppm/imported": {
-      "approved_by": "user",
-      "check": "pnm-source",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "The pinned P6 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels."
-    },
-    "compare/denoise-uint16-rgb/bands": {
-      "approved_by": "user",
-      "check": "fixbanding-uninitialized-rotation",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "The pinned CLI process_fixbanding allocates struct banding_data with malloc without initializing applyRotation, causing non-zero heap residue to trigger vertical banding rotation. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels."
-    },
-    "compare/denoise-uint16-rgb/bands_full": {
-      "approved_by": "user",
-      "check": "fixbanding-uninitialized-rotation",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Same upstream uninitialized applyRotation in process_fixbanding (malloc without zeroing) as compare/denoise-uint16-rgb/bands. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels."
-    },
-    "compare/demosaic-xtrans-top-uint16/rgb_00001": {
-      "approved_by": "user",
-      "check": "xtrans-uninitialized-homo-fringe",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Pinned librtprocess markesteijn.cc aliases homo with lab without zeroing outside [6, mrow-6)x[6, mcol-6); the 5x5 homogeneity sum reads uninitialized bytes affecting border distances 8-10 px. Accept deterministic zero-initialized homo when layout, metadata, border 0-7 px, and all interior pixels >=11 px match exactly."
-    },
-    "compare/demosaic-xtrans-top-uint16/pp_light_0001": {
-      "approved_by": "user",
-      "check": "xtrans-uninitialized-homo-fringe",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (preprocess -debayer)."
-    },
-    "compare/demosaic-xtrans-bottom-float32/rgb_00001": {
-      "approved_by": "user",
-      "check": "xtrans-uninitialized-homo-fringe",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (float32 BOTTOM-UP convert -debayer)."
-    },
-    "compare/demosaic-xtrans-bottom-float32/pp_light_0001": {
-      "approved_by": "user",
-      "check": "xtrans-uninitialized-homo-fringe",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (float32 BOTTOM-UP preprocess -debayer)."
-    },
-    "compare/demosaic-xtrans-tiles-uint16/rgb_00001": {
-      "approved_by": "user",
-      "check": "xtrans-uninitialized-homo-fringe",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (multi-tile uint16 convert -debayer)."
-    },
-    "compare/demosaic-xtrans-tiles-uint16/pp_light_0001": {
-      "approved_by": "user",
-      "check": "xtrans-uninitialized-homo-fringe",
-      "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
-      "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (multi-tile uint16 preprocess -debayer)."
-    }
+ "approved_deviations": {
+  "compare/cli-relative-script-no-fallback/relative-script-no-fallback": {
+   "approved_by": "user",
+   "check": "missing-relative-script",
+   "reason": "The pinned WSL CLI crashes when the relative script is absent from -d. Accept exit 1 with the missing-file diagnostic, no fallback execution, and no new files.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
   },
-  "requirements": [
-    {
-      "id": "scope/commands",
-      "source": "src/core/command_list.h; src/core/command.c; src/main-cli.c",
-      "behavior": "Expand every command and CLI option into explicit/default arguments, compatible command modes and failure cases; cover stdin, named pipes, exit status and persistent settings.",
-      "criterion": "All command entries have test IDs for accepted and rejected invocations with output or side-effect evidence.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/gui",
-      "source": "src/gui/siril3.glade; src/gui/siril-window.c; src/gui/siril-shortcuts.ui",
-      "behavior": "Walk primary windows, menus, settings, dialogs, dynamic controls, shortcuts and task lifecycle on the same platform as the Rust app.",
-      "criterion": "Record defaults, focus, enablement, persistence, results, cancellation and error states with matching interactions and screenshots on both apps.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/formats",
-      "source": "src/io/conversion.c; src/io/image_format_fits.c; src/io/image_formats_libraries.c; src/io/ser.c",
-      "behavior": "Inventory import/export and sequence containers by library/feature; include cutoffs, WCS, compressed HDUs, scaling, metadata, truncated inputs and overwrite behavior.",
-      "criterion": "Record the pinned runtime's format list and build capabilities; replay read/write round trips for each applicable format and variant.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/pinned-native-gui",
-      "source": "build/windows/; .gitlab-ci.yml",
-      "behavior": "Build and launch the pinned native Windows reference GUI.",
-      "criterion": "Version, build options and binary hash recorded; repeatable capture with an isolated configuration.",
-      "status": "blocked"
-    },
-    {
-      "id": "scope/gui-open-fits",
-      "source": "src/io/single_image.c; src/gui/image_display.c",
-      "behavior": "Compare the startup window, then open the same FITS fixture and verify the canvas and controls.",
-      "criterion": "Both native Windows applications respond to the same action with matching visible controls, image and window state. Cross-platform screenshots are diagnostic only.",
-      "status": "blocked"
-    },
-    {
-      "id": "scope/calibration-cfa",
-      "source": "src/core/preprocess.c; src/rt/rt_algo.cc; scripts/OSC_Preprocessing.ssf",
-      "behavior": "Preprocess CFA data with darks, cosmetic correction, optimization, flat equalization and the reference demosaicing options.",
-      "criterion": "Compare calibrated frames and metadata, then run the unmodified OSC scripts to final FITS output.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/registration",
-      "source": "src/registration/registration.c; src/registration/global.c; src/opencv/opencv.cpp",
-      "behavior": "Compare registration methods, interpolation, Drizzle, WCS, selected frames and output sequence containers.",
-      "criterion": "Same fixtures yield matching shifts, frame status, transforms, metadata, and resampled or stacked outputs.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/stack-containers",
-      "source": "src/stacking/; src/core/sequence_filtering.c",
-      "behavior": "Audit SER/FITSEQ, date trails, settings and defaults, filter thresholds, frame exclusions, cancellation and stacking statistics across sessions.",
-      "criterion": "Compare per-frame selection, saved sequence state and output, including expected errors.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/geometry-wcs",
-      "source": "src/algos/geometry.c; src/algos/astrometry_solver.c; src/opencv/opencv.cpp",
-      "behavior": "Check geometry for WCS, other FITS encodings, GUI selection/undo, resampling and non-orthogonal rotations.",
-      "criterion": "Compare geometry, astrometry keywords and operation state on both programs; use real solved FITS fixtures as well as synthetic images.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/postprocessing",
-      "source": "src/algos/; src/filters/; src/core/command_list.h",
-      "behavior": "Catalog post-processing entry points including stretch, background extraction, colour, deconvolution, photometry and pixel filters.",
-      "criterion": "Each in-scope operation is checked with reference default, representative non-default, and invalid input cases.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/postprocessing-fmedian",
-      "source": "src/core/command_list.h; src/filters/median.c; src/gui/siril3.glade",
-      "behavior": "Reproduce fmedian and the Median Filter dialog, including kernel size, modulation and border behavior.",
-      "criterion": "Compare integer and float FITS, edge and impulse samples, parameter errors and GUI defaults/application against the pinned build.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/postprocessing-rmgreen",
-      "source": "src/core/command_list.h; src/core/command.c; src/gui/siril3.glade",
-      "behavior": "Reproduce rmgreen and the Remove Green Noise dialog for RGB images, including protection settings and mono input handling.",
-      "criterion": "Compare all channels, metadata, modes, mono and invalid-argument behavior, and GUI defaults/application against the pinned build.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/postprocessing-fixbanding",
-      "source": "src/core/command_list.h; src/core/command.c; src/gui/siril3.glade",
-      "behavior": "Reproduce fixbanding and the Banding Reduction dialog, including amount, sigma and GUI options.",
-      "criterion": "Compare striped and flat mono/RGB FITS, non-default settings, invalid arguments and GUI defaults/application against the pinned build.",
-      "status": "partial"
-    },
-    {
-      "id": "scope/shipped-workflows",
-      "source": "scripts/; 3rdparty/scripts/en/",
-      "behavior": "Run all five installed English .ssf scripts without edits on the same astronomical datasets.",
-      "criterion": "Match exit, output files, frame and channel selection, metadata and final pixels; include representative non-synthetic input.",
-      "status": "partial"
-    }
-  ]
+  "compare/demosaic-xtrans-bottom-float32/pp_light_0001": {
+   "approved_by": "user",
+   "check": "xtrans-uninitialized-homo-fringe",
+   "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (float32 BOTTOM-UP preprocess -debayer).",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/demosaic-xtrans-bottom-float32/rgb_00001": {
+   "approved_by": "user",
+   "check": "xtrans-uninitialized-homo-fringe",
+   "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (float32 BOTTOM-UP convert -debayer).",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/demosaic-xtrans-tiles-uint16/pp_light_0001": {
+   "approved_by": "user",
+   "check": "xtrans-uninitialized-homo-fringe",
+   "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (multi-tile uint16 preprocess -debayer).",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/demosaic-xtrans-tiles-uint16/rgb_00001": {
+   "approved_by": "user",
+   "check": "xtrans-uninitialized-homo-fringe",
+   "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (multi-tile uint16 convert -debayer).",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/demosaic-xtrans-top-uint16/pp_light_0001": {
+   "approved_by": "user",
+   "check": "xtrans-uninitialized-homo-fringe",
+   "reason": "Same upstream uninitialized homo buffer in markesteijn.cc affecting border distances 8-10 px (preprocess -debayer).",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/demosaic-xtrans-top-uint16/rgb_00001": {
+   "approved_by": "user",
+   "check": "xtrans-uninitialized-homo-fringe",
+   "reason": "Pinned librtprocess markesteijn.cc aliases homo with lab without zeroing outside [6, mrow-6)x[6, mcol-6); the 5x5 homogeneity sum reads uninitialized bytes affecting border distances 8-10 px. Accept deterministic zero-initialized homo when layout, metadata, border 0-7 px, and all interior pixels >=11 px match exactly.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/denoise-uint16-rgb/bands": {
+   "approved_by": "user",
+   "check": "fixbanding-uninitialized-rotation",
+   "reason": "The pinned CLI process_fixbanding allocates struct banding_data with malloc without initializing applyRotation, causing non-zero heap residue to trigger vertical banding rotation. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/denoise-uint16-rgb/bands_full": {
+   "approved_by": "user",
+   "check": "fixbanding-uninitialized-rotation",
+   "reason": "Same upstream uninitialized applyRotation in process_fixbanding (malloc without zeroing) as compare/denoise-uint16-rgb/bands. Accept deterministic horizontal banding (applyRotation=FALSE) when candidate matches horizontal exact pixels and reference matches vertical exact pixels.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/format-pgm/imported": {
+   "approved_by": "user",
+   "check": "pnm-source",
+   "reason": "The pinned P5 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/format-ppm/imported": {
+   "approved_by": "user",
+   "check": "pnm-source",
+   "reason": "The pinned P6 conversion can read uninitialized pixels after skipping writes. Accept deterministic import matching the source raster, not the faulty oracle pixels.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/stats-family/histo-byte8": {
+   "approved_by": "user",
+   "check": "histo-byte8-upstream-gsl-abort",
+   "reason": "get_histo_size() returns UCHAR_MAX for orig_bitpix == BYTE_IMG, so process_histo() reads a 256-bin GSL histogram up to index 65535 and the pinned CLI aborts with SIGABRT. Accept the documented 65536-line histo output with the undefined tail zero-filled, and no crash, when the 8/16-bit and float histograms are byte-identical.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  }
+ },
+ "partly_implemented": [
+  "flag/directory",
+  "flag/script",
+  "flag/version",
+  "flag/format",
+  "flag/initfile",
+  "command/cd",
+  "command/close",
+  "command/convert",
+  "command/crop",
+  "command/exit",
+  "command/load",
+  "command/fill",
+  "command/fixbanding",
+  "command/fmedian",
+  "command/rmgreen",
+  "command/mirrorx",
+  "command/mirrory",
+  "command/nozero",
+  "command/offset",
+  "command/preprocess",
+  "command/register",
+  "command/requires",
+  "command/rotatepi",
+  "command/save",
+  "command/seqextract_ha",
+  "command/seqextract_haoiii",
+  "command/set16bits",
+  "command/set32bits",
+  "command/stack"
+ ],
+ "requirements": [
+  {
+   "behavior": "Expand every command and CLI option into explicit/default arguments, compatible command modes and failure cases; cover stdin, named pipes, exit status and persistent settings.",
+   "criterion": "All command entries have test IDs for accepted and rejected invocations with output or side-effect evidence.",
+   "id": "scope/commands",
+   "source": "src/core/command_list.h; src/core/command.c; src/main-cli.c",
+   "status": "partial"
+  },
+  {
+   "behavior": "Walk primary windows, menus, settings, dialogs, dynamic controls, shortcuts and task lifecycle on the same platform as the Rust app.",
+   "criterion": "Record defaults, focus, enablement, persistence, results, cancellation and error states with matching interactions and screenshots on both apps.",
+   "id": "scope/gui",
+   "source": "src/gui/siril3.glade; src/gui/siril-window.c; src/gui/siril-shortcuts.ui",
+   "status": "partial"
+  },
+  {
+   "behavior": "Inventory import/export and sequence containers by library/feature; include cutoffs, WCS, compressed HDUs, scaling, metadata, truncated inputs and overwrite behavior.",
+   "criterion": "Record the pinned runtime's format list and build capabilities; replay read/write round trips for each applicable format and variant.",
+   "id": "scope/formats",
+   "source": "src/io/conversion.c; src/io/image_format_fits.c; src/io/image_formats_libraries.c; src/io/ser.c",
+   "status": "partial"
+  },
+  {
+   "behavior": "Build and launch the pinned native Windows reference GUI.",
+   "criterion": "Version, build options and binary hash recorded; repeatable capture with an isolated configuration.",
+   "id": "scope/pinned-native-gui",
+   "source": "build/windows/; .gitlab-ci.yml",
+   "status": "blocked"
+  },
+  {
+   "behavior": "Compare the startup window, then open the same FITS fixture and verify the canvas and controls.",
+   "criterion": "Both native Windows applications respond to the same action with matching visible controls, image and window state. Cross-platform screenshots are diagnostic only.",
+   "id": "scope/gui-open-fits",
+   "source": "src/io/single_image.c; src/gui/image_display.c",
+   "status": "blocked"
+  },
+  {
+   "behavior": "Preprocess CFA data with darks, cosmetic correction, optimization, flat equalization and the reference demosaicing options.",
+   "criterion": "Compare calibrated frames and metadata, then run the unmodified OSC scripts to final FITS output.",
+   "id": "scope/calibration-cfa",
+   "source": "src/core/preprocess.c; src/rt/rt_algo.cc; scripts/OSC_Preprocessing.ssf",
+   "status": "partial"
+  },
+  {
+   "behavior": "Compare registration methods, interpolation, Drizzle, WCS, selected frames and output sequence containers.",
+   "criterion": "Same fixtures yield matching shifts, frame status, transforms, metadata, and resampled or stacked outputs.",
+   "id": "scope/registration",
+   "source": "src/registration/registration.c; src/registration/global.c; src/opencv/opencv.cpp",
+   "status": "partial"
+  },
+  {
+   "behavior": "Audit SER/FITSEQ, date trails, settings and defaults, filter thresholds, frame exclusions, cancellation and stacking statistics across sessions.",
+   "criterion": "Compare per-frame selection, saved sequence state and output, including expected errors.",
+   "id": "scope/stack-containers",
+   "source": "src/stacking/; src/core/sequence_filtering.c",
+   "status": "partial"
+  },
+  {
+   "behavior": "Check geometry for WCS, other FITS encodings, GUI selection/undo, resampling and non-orthogonal rotations.",
+   "criterion": "Compare geometry, astrometry keywords and operation state on both programs; use real solved FITS fixtures as well as synthetic images.",
+   "id": "scope/geometry-wcs",
+   "source": "src/algos/geometry.c; src/algos/astrometry_solver.c; src/opencv/opencv.cpp",
+   "status": "partial"
+  },
+  {
+   "behavior": "Catalog post-processing entry points including stretch, background extraction, colour, deconvolution, photometry and pixel filters.",
+   "criterion": "Each in-scope operation is checked with reference default, representative non-default, and invalid input cases.",
+   "id": "scope/postprocessing",
+   "source": "src/algos/; src/filters/; src/core/command_list.h",
+   "status": "partial"
+  },
+  {
+   "behavior": "Reproduce fmedian and the Median Filter dialog, including kernel size, modulation and border behavior.",
+   "criterion": "Compare integer and float FITS, edge and impulse samples, parameter errors and GUI defaults/application against the pinned build.",
+   "id": "scope/postprocessing-fmedian",
+   "source": "src/core/command_list.h; src/filters/median.c; src/gui/siril3.glade",
+   "status": "partial"
+  },
+  {
+   "behavior": "Reproduce rmgreen and the Remove Green Noise dialog for RGB images, including protection settings and mono input handling.",
+   "criterion": "Compare all channels, metadata, modes, mono and invalid-argument behavior, and GUI defaults/application against the pinned build.",
+   "id": "scope/postprocessing-rmgreen",
+   "source": "src/core/command_list.h; src/core/command.c; src/gui/siril3.glade",
+   "status": "partial"
+  },
+  {
+   "behavior": "Reproduce fixbanding and the Banding Reduction dialog, including amount, sigma and GUI options.",
+   "criterion": "Compare striped and flat mono/RGB FITS, non-default settings, invalid arguments and GUI defaults/application against the pinned build.",
+   "id": "scope/postprocessing-fixbanding",
+   "source": "src/core/command_list.h; src/core/command.c; src/gui/siril3.glade",
+   "status": "partial"
+  },
+  {
+   "behavior": "Run all five installed English .ssf scripts without edits on the same astronomical datasets.",
+   "criterion": "Match exit, output files, frame and channel selection, metadata and final pixels; include representative non-synthetic input.",
+   "id": "scope/shipped-workflows",
+   "source": "scripts/; 3rdparty/scripts/en/",
+   "status": "partial"
+  }
+ ]
 }

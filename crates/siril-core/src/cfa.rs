@@ -2,89 +2,164 @@
 // Port of Siril src/algos/extraction.c and Bayer phase selection in
 // src/algos/demosaicing.c. Copyright (C) 2012-2021 team free-astro.
 
+use crate::extraction::{extract_ha, extract_ha_oiii};
 use crate::{fits::FitsImage, sequence::Sequence};
 use std::{fs, io, path::Path};
 
-/// Filter indices (R=0, G=1, B=2) in the in-memory FITS tile, row 0 first.
-pub(crate) fn filters(frame: &FitsImage) -> io::Result<[usize; 4]> {
-    let pattern = frame.keyword("BAYERPAT").unwrap_or("");
-    let mut tile = match pattern {
-        "BGGR" => [2, 1, 1, 0],
-        "GRBG" => [1, 0, 2, 1],
-        "GBRG" => [1, 2, 0, 1],
-        p if p.len() <= 4 => [0, 1, 1, 2], // Default preference: RGGB.
-        _ => {
+/// Pattern names in `sensor_pattern` order (`filter_pattern[]` upstream).
+pub(crate) const PATTERNS: [&str; 4] = ["RGGB", "BGGR", "GBRG", "GRBG"];
+
+/// The `com.pref.debayer` settings that drive `get_bayer_pattern()` and
+/// `retrieve_Bayer_pattern()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PhaseOptions {
+    /// `com.pref.debayer.use_bayer_header`
+    pub use_bayer_header: bool,
+    /// `com.pref.debayer.bayer_pattern`, an index into [`PATTERNS`].
+    pub pattern: usize,
+    /// `com.pref.debayer.top_down`
+    pub roworder_top_down: bool,
+    /// `com.pref.debayer.xbayeroff`
+    pub x_offset: i32,
+    /// `com.pref.debayer.ybayeroff`
+    pub y_offset: i32,
+}
+
+impl Default for PhaseOptions {
+    fn default() -> Self {
+        Self {
+            use_bayer_header: true,
+            pattern: 0,
+            roworder_top_down: true,
+            x_offset: 0,
+            y_offset: 0,
+        }
+    }
+}
+
+/// Message emitted by `get_bayer_pattern()` when the header disagrees with the
+/// configured pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PatternNote {
+    /// `No Bayer pattern found in the header file.`
+    MissingInHeader,
+    /// `Bayer pattern found in header ... Overriding settings.`
+    Overridden {
+        header: &'static str,
+        settings: &'static str,
+    },
+}
+
+/// `retrieveBayerPatternFromChar()`: `filter_pattern[]` index, `None` when the
+/// string is not a 4-character Bayer pattern.
+fn pattern_index(name: &str) -> Option<usize> {
+    PATTERNS
+        .iter()
+        .position(|pattern| pattern.eq_ignore_ascii_case(name))
+}
+
+/// `get_bayer_pattern()`: the pattern that applies to `frame` before the
+/// orientation corrections of `retrieve_Bayer_pattern()`.
+///
+/// A header pattern longer than four characters means an X-Trans sensor, which
+/// upstream reports as an error and the caller turns into a failure.
+pub(crate) fn select_pattern(
+    frame: &FitsImage,
+    options: &PhaseOptions,
+) -> io::Result<(&'static str, Option<PatternNote>)> {
+    let mut selected = options.pattern.min(PATTERNS.len() - 1);
+    let mut note = None;
+    if options.use_bayer_header {
+        let header = frame.keyword("BAYERPAT").unwrap_or("");
+        if header.len() > 4 {
             return Err(io::Error::other(
                 "XTRANS pattern not supported for this feature.",
             ));
         }
-    };
-    if frame.keyword("XBAYROFF") == Some("1") {
-        tile.swap(0, 1);
-        tile.swap(2, 3);
+        match pattern_index(header) {
+            Some(index) => {
+                if index != selected {
+                    note = Some(PatternNote::Overridden {
+                        header: PATTERNS[index],
+                        settings: PATTERNS[selected],
+                    });
+                    selected = index;
+                }
+            }
+            None => note = Some(PatternNote::MissingInHeader),
+        }
     }
-    if (frame.keyword("YBAYROFF") == Some("1"))
-        ^ (frame.keyword("ROWORDER") == Some("BOTTOM-UP") && frame.height().is_multiple_of(2))
-    {
-        tile.swap(0, 2);
-        tile.swap(1, 3);
-    }
-    Ok(tile)
+    Ok((PATTERNS[selected], note))
 }
 
-fn extract(frame: &FitsImage, dual: bool) -> io::Result<(FitsImage, Option<FitsImage>)> {
+/// `retrieve_Bayer_pattern()`: `retrieveBayerPatternFromChar()` index after the
+/// XBAYEROFF/YBAYROFF/ROWORDER corrections.
+fn corrected_index(frame: &FitsImage, options: &PhaseOptions) -> io::Result<usize> {
+    let (name, _) = select_pattern(frame, options)?;
+    let mut pattern = pattern_index(name).unwrap_or(0);
+    let (x_offset, y_offset) = if options.use_bayer_header {
+        (
+            frame.keyword("XBAYROFF").map(|v| v.parse::<i32>()).transpose(),
+            frame.keyword("YBAYROFF").map(|v| v.parse::<i32>()).transpose(),
+        )
+    } else {
+        (Ok(Some(options.x_offset)), Ok(Some(options.y_offset)))
+    };
+    let top_down = if options.use_bayer_header {
+        match frame.keyword("ROWORDER") {
+            Some("TOP-DOWN") => true,
+            Some("BOTTOM-UP") => false,
+            _ => options.roworder_top_down,
+        }
+    } else {
+        options.roworder_top_down
+    };
+    // `xbayeroff == 1` swaps RGGB/GRBG and BGGR/GBRG.
+    if x_offset.unwrap_or(None) == Some(1) {
+        pattern = [3, 2, 1, 0][pattern];
+    }
+    // `ybayeroff == 1` swaps RGGB/GBRG and BGGR/GRBG.
+    if y_offset.unwrap_or(None) == Some(1) {
+        pattern = [2, 3, 0, 1][pattern];
+    }
+    // A bottom-up frame with an even height needs the same row swap.
+    if !top_down && frame.height().is_multiple_of(2) {
+        pattern = [2, 3, 0, 1][pattern];
+    }
+    Ok(pattern)
+}
+
+/// 2x2 tile of filter indices (`R=0, G=1, B=2`) in stored row order, i.e.
+/// `[TL, TR, BL, BR]` == upstream `[c0, c1, c2, c3]`.
+pub(crate) fn tile(frame: &FitsImage, options: &PhaseOptions) -> io::Result<[usize; 4]> {
+    Ok(match corrected_index(frame, options)? {
+        0 => [0, 1, 1, 2],
+        1 => [2, 1, 1, 0],
+        2 => [1, 2, 0, 1],
+        _ => [1, 0, 2, 1],
+    })
+}
+
+fn extract(
+    frame: &FitsImage,
+    options: &PhaseOptions,
+    dual: bool,
+) -> io::Result<(FitsImage, Option<FitsImage>)> {
     if frame.channels() != 1 {
         return Err(io::Error::other(
             "Siril cannot split CFA channel. Make sure your image is in CFA mode.",
         ));
     }
-    let (width, height) = (frame.width() / 2, frame.height() / 2);
-    if width == 0 || height == 0 {
-        return Err(io::Error::other(
-            "CFA extraction needs a complete Bayer tile",
-        ));
-    }
-    let red = filters(frame)?.iter().position(|&c| c == 0).unwrap();
-    let trio = [[1, 2, 3], [0, 2, 3], [1, 0, 3], [1, 2, 0]][red];
-    let stride = frame.width() as usize;
-    let count = width as usize * height as usize;
-    let input = frame.plane(0).unwrap();
-    let mut ha = Vec::with_capacity(count);
-    let mut oiii = dual.then(|| Vec::with_capacity(count));
-    let float = frame.bitpix() < 0;
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let i = (2 * y) * stride + 2 * x;
-            let c = [
-                input[i],
-                input[i + 1],
-                input[i + stride],
-                input[i + stride + 1],
-            ];
-            ha.push(c[red]);
-            if let Some(oiii) = oiii.as_mut() {
-                let [a, b, c] = trio.map(|i| c[i]);
-                oiii.push(if float {
-                    f64::from((a as f32 + b as f32 + c as f32) / 3.0)
-                } else {
-                    ((a + b + c) / 3.0).trunc()
-                });
-            }
-        }
-    }
-    let product = |pixels| {
-        let depth = if float { -32 } else { frame.bitpix() };
-        let mut output = frame.processed_layout((width, height, 1), depth, pixels, None);
-        output.remove_bayer();
-        output.scale_pixel_size(2.0);
-        output
-    };
-    Ok((product(ha), oiii.map(product)))
+    let tile = tile(frame, options)?;
+    let ha = extract_ha(frame, tile)?;
+    let oiii = dual.then(|| extract_ha_oiii(frame, tile)).transpose()?.map(|(_, o)| o);
+    Ok((ha, oiii))
 }
 
 pub(crate) fn extract_sequence(
     path: &Path,
     seq: &Sequence,
+    options: &PhaseOptions,
     prefix: &str,
     dual: bool,
 ) -> io::Result<()> {
@@ -108,7 +183,7 @@ pub(crate) fn extract_sequence(
     let result = (|| {
         for (out_index, index) in included.into_iter().enumerate() {
             let frame = FitsImage::open(seq.frame_path(path, index, "fit")?)?;
-            let (ha, oiii) = extract(&frame, dual)?;
+            let (ha, oiii) = extract(&frame, options, dual)?;
             for (seq, image) in outputs.iter().zip(std::iter::once(ha).chain(oiii)) {
                 let target = path.with_file_name(format!("{}.fit", seq.regular_stem(out_index)?));
                 image.save(&target, false)?;
@@ -391,7 +466,7 @@ mod tests {
             &[("BAYERPAT", "RGGB"), ("ROWORDER", "BOTTOM-UP")],
         );
         image.set_card("XPIXSZ", "2.3", "2.3");
-        let (ha, oiii) = extract(&image, true).unwrap();
+        let (ha, oiii) = extract(&image, &PhaseOptions::default(), true).unwrap();
         assert_eq!((ha.width(), ha.height()), (1, 1));
         assert_eq!(ha.plane(0).unwrap(), &[200.]);
         assert_eq!(oiii.unwrap().plane(0).unwrap(), &[67.]);

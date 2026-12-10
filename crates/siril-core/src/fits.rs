@@ -616,7 +616,7 @@ impl FitsImage {
         Ok(if self.bitpix == 8 { 255 } else { 65535 })
     }
 
-    fn refresh_range(&mut self) {
+    pub(crate) fn refresh_range(&mut self) {
         self.min_max = self
             .samples
             .iter()

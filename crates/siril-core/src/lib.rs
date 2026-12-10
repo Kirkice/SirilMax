@@ -5,8 +5,10 @@ mod output;
 pub mod calibration;
 mod camera_codec;
 mod cfa;
+pub mod commands;
 pub mod conversion;
 pub mod demosaicing;
+pub mod extraction;
 pub mod fits;
 pub mod fitseq;
 pub mod frame_filter;
@@ -25,3 +27,5 @@ pub mod sequence;
 pub mod ser;
 pub mod stacking;
 mod stars;
+
+pub mod stats;

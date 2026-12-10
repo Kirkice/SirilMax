@@ -75,6 +75,23 @@ def case_row(group, name, fixture):
         behavior = " ".join(args) + ("; supply a script over stdin" if stdin else "")
         criterion = ("Match the pinned exit code and format/version output, script completion, "
                      "expected diagnostic or exact FITS product as applicable.")
+    elif fixture is stack.extra.stats_fixture:
+        links = {'stats-log': ['command/stat', 'command/bg', 'command/bgnoise', 'command/entropy',
+                               'command/cdg'],
+                 'histograms': ['command/histo'],
+                 'histo-byte8': ['command/histo']}[name]
+        behavior = {'stats-log': 'stat, bg, bgnoise, entropy and cdg on uint16, RGB, float32 and 8-bit images',
+                    'histograms': 'histo on uint16, RGB and float32 images',
+                    'histo-byte8': 'histo on an 8-bit image'}[name]
+        criterion = ('Match the normalised log stream line for line (timings, epochs and directories '
+                     'excluded) and the generated histo_*.dat bytes exactly.')
+        if name == 'histo-byte8':
+            criterion = ('Approved deviation: the pinned build aborts in GSL (exit 134) because '
+                         'get_histo_size() returns 256 bins for BYTE_IMG while process_histo() reads '
+                         '65536; accept the documented 65536-line output instead.')
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'tools/parity_stack.py', 'fixture': group, 'behavior': behavior,
+                'criterion': criterion, 'status': 'not_run'}
     elif fixture is stack.error_fixture:
         script, diagnostic = stack.COMMAND_ERRORS[name]
         links += ['command/' + script.splitlines()[-1].split()[0].lower()]
@@ -192,6 +209,12 @@ def accepted_deviation(approval, reference, evidence):
                 and check.get('pass') is True
                 and check.get('candidate_horizontal_exact') is True
                 and check.get('reference_vertical_exact') is True)
+    if approval['check'] == 'histo-byte8-upstream-gsl-abort':
+        # `wsl.exe --exec` reports the reference SIGABRT as 134; a native run as -6.
+        return (evidence.get('reference_exit') in (-6, 134)
+                and evidence.get('candidate_exit') == 0
+                and evidence.get('candidate_lines') == 65536
+                and evidence.get('documented_output') is True)
     if approval['check'] == 'xtrans-uninitialized-homo-fringe':
         fringe = evidence.get('differences_by_border_distance') or {}
         different = evidence.get('different_pixels')

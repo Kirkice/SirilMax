@@ -22,6 +22,44 @@ use std::{
 
 const BASELINE: [u32; 3] = [0, 99, 11];
 
+/// A line produced while executing a script or a console command.
+#[derive(Clone, Copy, Debug)]
+pub enum Message<'a> {
+    /// A log message. The console prints it with a "log: " prefix.
+    Log(&'a str),
+    /// Raw standard output that bypasses the log prefix (timestamps,
+    /// progress reports and the "Script thread exiting" trailer).
+    Raw(&'a str),
+}
+
+impl<'a> Message<'a> {
+    pub fn text(self) -> &'a str {
+        match self {
+            Message::Log(text) | Message::Raw(text) => text,
+        }
+    }
+}
+
+/// Strips the Windows verbatim prefix so logged paths read like the reference
+/// implementation's plain absolute paths.
+fn simplify_path(path: PathBuf) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
 #[derive(Clone, Copy)]
 pub struct SessionOptions {
     pub force_16bit: bool,
@@ -57,6 +95,8 @@ pub struct Session {
     directory: PathBuf,
     image: Option<FitsImage>,
     selection: Option<[u32; 4]>,
+    /// `com.uniq->filename` as loaded, used for derived output names.
+    image_name: Option<String>,
     force_16bit: bool,
     check_requires: bool,
     debayer_algo: u32,
@@ -86,7 +126,7 @@ impl Session {
         directory: impl Into<PathBuf>,
         options: SessionOptions,
     ) -> io::Result<Self> {
-        let directory = std::fs::canonicalize(directory.into())?;
+        let directory = simplify_path(std::fs::canonicalize(directory.into())?);
         if !directory.is_dir() {
             return Err(invalid("working path is not a directory"));
         }
@@ -94,6 +134,7 @@ impl Session {
             directory,
             image: None,
             selection: None,
+            image_name: None,
             force_16bit: options.force_16bit,
             check_requires: options.check_requires,
             debayer_algo: options.debayer_algo,
@@ -109,6 +150,10 @@ impl Session {
                 .unwrap_or(1),
             memory_ratio: 0.9,
         })
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn image(&self) -> Option<&FitsImage> {
@@ -128,53 +173,143 @@ impl Session {
         }
     }
 
-    pub fn run(&mut self, input: impl BufRead, mut log: impl FnMut(&str)) -> io::Result<()> {
-        let saved = self.directory.clone();
-        let result = self.run_inner(input, &mut log);
-        self.directory = saved;
-        result
+    pub fn run(&mut self, input: impl BufRead, log: impl FnMut(Message)) -> io::Result<()> {
+        self.run_mode(input, log, true)
     }
 
-    fn run_inner(&mut self, input: impl BufRead, mut log: impl FnMut(&str)) -> io::Result<()> {
+    /// Executes a single line as if it had been typed in the interactive
+    /// console: non-scriptable commands are allowed and `requires` is not
+    /// enforced. Used by the GUI and by tests that exercise GUI-only commands.
+    pub fn command_line(&mut self, line: &str, mut log: impl FnMut(Message)) -> io::Result<()> {
+        let words = tokenize(line)?;
+        let Some((command, args)) = words.split_first() else {
+            return Ok(());
+        };
+        self.dispatch(command, args, &mut log, false)?;
+        Ok(())
+    }
+
+    fn run_mode(
+        &mut self,
+        input: impl BufRead,
+        mut log: impl FnMut(Message),
+        script: bool,
+    ) -> io::Result<()> {
+        let saved = self.directory.clone();
+        let started = std::time::Instant::now();
         let mut checked = false;
+        let mut failure: Option<io::Error> = None;
         for (index, line) in input.lines().enumerate() {
-            let result = (|| {
-                let line = line?;
-                let line = if index == 0 {
-                    line.trim_start_matches('\u{feff}')
-                } else {
-                    &line
-                };
-                if line.starts_with('#') {
-                    log(line);
-                    return Ok(true);
-                }
-                let words = tokenize(line)?;
-                let Some((command, args)) = words.split_first() else {
-                    return Ok(true);
-                };
-                if command.eq_ignore_ascii_case("requires") {
-                    checked = true;
-                } else if self.check_requires && !checked {
-                    return Err(invalid(
-                        "The \"requires\" command is missing at the top of the script file. This command is needed to check script compatibility.",
-                    ));
-                }
-                log(&format!("Running command: {command}"));
-                self.execute(&command.to_ascii_lowercase(), args, &mut log)
-            })();
-            match result {
-                Ok(true) => {}
-                Ok(false) => break,
+            let line = match line {
+                Ok(line) => line,
                 Err(error) => {
-                    let error: io::Error = error;
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("Error in line {}: {error}", index + 1),
-                    ));
+                    failure = Some(error);
+                    break;
                 }
+            };
+            let line = if index == 0 {
+                line.trim_start_matches('\u{feff}').to_string()
+            } else {
+                line
+            };
+            // Comments are echoed as-is.
+            if line.starts_with('#') {
+                log(Message::Log(&line));
+                continue;
+            }
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let words = match tokenize(line) {
+                Ok(words) => words,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let Some((command, args)) = words.split_first() else {
+                continue;
+            };
+            if command.eq_ignore_ascii_case("requires") {
+                checked = true;
+            } else if self.check_requires && !checked {
+                log(Message::Log(
+                    "The \"requires\" command is missing at the top of the script file. This command is needed to check script compatibility.",
+                ));
+                failure = Some(invalid("script does not start with requires"));
+                break;
+            }
+            if let Err(error) = self.dispatch(command, args, &mut log, script) {
+                // `parse_line()` replaces the blanks with NULs in place, so the
+                // C message shows only the first word of the failing line.
+                let shown = line.split_ascii_whitespace().next().unwrap_or(line);
+                log(Message::Log(&format!(
+                    "Error in line {}: '{shown}'.",
+                    index + 1
+                )));
+                log(Message::Log("Exiting batch processing."));
+                failure = Some(error);
+                break;
             }
         }
+        // `com.script = FALSE` and siril_change_dir(saved_cwd).
+        self.directory = saved;
+        log(Message::Log(&format!(
+            "Setting CWD (Current Working Directory) to '{}'",
+            self.directory.display()
+        )));
+        match failure {
+            None => {
+                log(Message::Log("Script execution finished successfully."));
+                show_time_msg(
+                    &mut log,
+                    "Total execution time",
+                    started.elapsed(),
+                );
+                log(Message::Raw("Script thread exiting"));
+                Ok(())
+            }
+            Some(error) => {
+                log(Message::Log("Script execution failed."));
+                log(Message::Raw("progress: Script execution failed., 100.00%"));
+                log(Message::Raw("Script thread exiting"));
+                Err(error)
+            }
+        }
+    }
+
+    /// Mirrors `execute_command()` from command_line_processor.c: command
+    /// lookup, argument-count validation, the scriptable check and the
+    /// "Running command" echo.
+    fn dispatch(
+        &mut self,
+        command: &str,
+        args: &[String],
+        mut log: impl FnMut(Message),
+        script: bool,
+    ) -> io::Result<()> {
+        let Some(info) = crate::commands::find(command) else {
+            log(Message::Log(&format!(
+                "Unknown command: '{command}' or not implemented yet"
+            )));
+            return Err(unsupported(format!("unknown command: {command}")));
+        };
+        if args.len() < info.nbarg {
+            log(Message::Log(&format!("Usage: {}", info.usage)));
+            return Err(invalid(format!("missing arguments for {command}")));
+        }
+        if script && !info.scriptable {
+            log(Message::Log(&format!(
+                "This command cannot be used in a script: {}",
+                info.name
+            )));
+            return Err(invalid(format!("not scriptable: {command}")));
+        }
+        log(Message::Log(&format!("Running command: {command}")));
+        let raw = format!("{}: running command {command}", unix_time());
+        log(Message::Raw(&raw));
+        self.execute(&command.to_ascii_lowercase(), args, &mut log)?;
         Ok(())
     }
 
@@ -182,8 +317,8 @@ impl Session {
         &mut self,
         command: &str,
         args: &[String],
-        mut log: impl FnMut(&str),
-    ) -> io::Result<bool> {
+        mut log: impl FnMut(Message),
+    ) -> io::Result<()> {
         match (command, args) {
             ("requires", [req]) => {
                 let values = req
@@ -208,46 +343,145 @@ impl Session {
                         .collect::<Vec<_>>()
                         .join(" "),
                 );
-                let path = std::fs::canonicalize(target)?;
-                if !path.is_dir() {
-                    return Err(invalid("working path is not a directory"));
-                }
+                let path = if target.is_dir() {
+                    simplify_path(std::fs::canonicalize(&target)?)
+                } else {
+                    log(Message::Log(&format!(
+                        "'{}' No such file or directory",
+                        target.display()
+                    )));
+                    return Err(invalid("working path does not exist"));
+                };
                 self.directory = path;
+                log(Message::Log(&format!(
+                    "Setting CWD (Current Working Directory) to '{}'",
+                    self.directory.display()
+                )));
             }
             ("load", [image, tail @ ..]) => {
-                let path = self.directory.join(
-                    std::iter::once(image)
-                        .chain(tail)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                );
+                let name = std::iter::once(image)
+                    .chain(tail)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let path = self.directory.join(&name);
+                // close_single_image() / free_image_data() announce themselves on
+                // stdout before the new file is read.
+                log(Message::Raw("MODE: closing single image"));
+                log(Message::Raw(
+                    "free_image_data() called, clearing loaded image",
+                ));
                 if !path.try_exists()? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "File [{}] does not exist.",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    ));
+                    log(Message::Log(&format!("File [{name}] does not exist.")));
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
                 }
-                self.image = Some(crate::image_io::open(path)?);
+                let opened = crate::image_io::open(path)?;
+                if crate::commands::is_fits_extension(
+                    Path::new(&name)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or_default(),
+                ) {
+                    log(Message::Log(&format!(
+                        "Reading FITS: file {name}, {} layer(s), {}x{} pixels",
+                        opened.channels(),
+                        opened.width(),
+                        opened.height()
+                    )));
+                }
+                self.image = Some(opened);
                 self.selection = None;
+                self.image_name = Some(name.clone());
+                log(Message::Raw("Loading image OK, now displaying"));
             }
             ("save", [path]) => {
                 let image = self
                     .image
                     .as_ref()
                     .ok_or_else(|| invalid("no image is loaded"))?;
-                image.save_processed_image(
-                    output_fits_with_ext(self.directory.join(path), &self.fits_ext)?,
-                    true,
-                )?;
+                let target = output_fits_with_ext(self.directory.join(path), &self.fits_ext)?;
+                // `savefits()` logs the name it actually opened, which keeps a
+                // non-FITS suffix and appends the configured extension.
+                let name = if has_fits_extension(Path::new(path)) {
+                    path.clone()
+                } else {
+                    format!("{path}{}", self.fits_ext)
+                };
+                Self::save_fits(image, &name, &target, &mut log)?;
+            }
+            ("split_cfa", []) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid("This command cannot be applied on a sequence."))?;
+                if image.channels() == 1 {
+                    let stem = self.image_stem()?;
+                    let planes = crate::extraction::split_cfa(image)?;
+                    for (index, plane) in planes.iter().enumerate() {
+                        let name = format!("CFA{index}_{stem}{}", self.fits_ext);
+                        let path = self.directory.join(&name);
+                        Self::save_fits(plane, &name, &path, &mut log)?;
+                    }
+                } else {
+                    log(Message::Log(
+                        "Siril cannot split CFA channel. Make sure your image is in CFA mode.",
+                    ));
+                    return Err(invalid("split_cfa needs a CFA image"));
+                }
+            }
+            ("extract_ha" | "extract_green" | "extract_haoiii", []) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid("This command cannot be applied on a sequence."))?;
+                if image.channels() != 1 {
+                    log(Message::Log(
+                        "Siril cannot split CFA channel. Make sure your image is in CFA mode.",
+                    ));
+                    return Err(invalid("CFA extraction needs a CFA image"));
+                }
+                let stem = self.image_stem()?;
+                let tile = self.log_pattern(image, &mut log)?;
+                match command {
+                    "extract_ha" => {
+                        let product = crate::extraction::extract_ha(image, tile)?;
+                        let name = format!("Ha_{stem}{}", self.fits_ext);
+                        let path = self.directory.join(&name);
+                        Self::save_fits(&product, &name, &path, &mut log)?;
+                    }
+                    "extract_green" => {
+                        let product = crate::extraction::extract_green(image, tile)?;
+                        let name = format!("Green_{stem}{}", self.fits_ext);
+                        let path = self.directory.join(&name);
+                        Self::save_fits(&product, &name, &path, &mut log)?;
+                    }
+                    _ => {
+                        let (ha, oiii) = crate::extraction::extract_ha_oiii(image, tile)?;
+                        let paths = [
+                            (format!("Ha_{stem}{}", self.fits_ext), &ha),
+                            (format!("OIII_{stem}{}", self.fits_ext), &oiii),
+                        ];
+                        for (name, product) in paths {
+                            let path = self.directory.join(&name);
+                            Self::save_fits(product, &name, &path, &mut log)?;
+                        }
+                    }
+                }
+            }
+            ("grey_flat", []) => {
+                let image = self.geometry_image()?;
+                if image.channels() != 1 {
+                    log(Message::Log(
+                        "Siril cannot split CFA channel. Make sure your image is in CFA mode.",
+                    ));
+                    return Err(invalid("grey_flat needs a CFA image"));
+                }
+                crate::extraction::grey_flat(image)?;
             }
             ("setext", [ext]) => {
                 let lower = ext.to_ascii_lowercase();
                 if !matches!(lower.as_str(), "fit" | "fts" | "fits") {
-                    log(&format!("FITS extension unknown: {ext}"));
+                    log(Message::Log(&format!("FITS extension unknown: {ext}")));
                 }
                 self.fits_ext = format!(".{lower}");
             }
@@ -262,7 +496,7 @@ impl Session {
                     )));
                 }
                 self.max_threads = proc_in;
-                log(&format!("Using now {proc_in} logical processor(s)"));
+                log(Message::Log(&format!("Using now {proc_in} logical processor(s)")));
             }
             ("setmem", [ratio]) => {
                 let ratio = ratio.parse::<f64>().unwrap_or(0.0);
@@ -272,12 +506,12 @@ impl Session {
                     ));
                 }
                 if ratio > 1.0 {
-                    log(&format!(
+                    log(Message::Log(&format!(
                         "Setting the ratio of memory used for stacking above 1 will require the use of on-disk memory, which can be very slow and is unrecommended ({ratio} requested)"
-                    ));
+                    )));
                 }
                 self.memory_ratio = ratio;
-                log(&format!("Usable memory for stacking changed to {ratio}"));
+                log(Message::Log(&format!("Usable memory for stacking changed to {ratio}")));
             }
             ("setref", [sequence, image_number]) => {
                 let path = input_sequence(self.directory.join(sequence));
@@ -295,16 +529,21 @@ impl Session {
                 seq.save(&path, true)?;
             }
             ("close", []) => {
+                log(Message::Raw("MODE: closing single image"));
+                log(Message::Raw(
+                    "free_image_data() called, clearing loaded image",
+                ));
                 self.image = None;
                 self.selection = None;
+                self.image_name = None;
             }
             ("set16bits" | "set32bits", []) => {
                 self.force_16bit = command == "set16bits";
-                log(if self.force_16bit {
+                log(Message::Log(if self.force_16bit {
                     "16-bit per channel in processed images mode is active"
                 } else {
                     "32-bit per channel in processed images mode is active"
-                });
+                }));
             }
             ("mirrorx" | "mirrory" | "rotatepi", _) => {
                 let image = self.geometry_image()?;
@@ -346,7 +585,7 @@ impl Session {
                     if !args.is_empty() {
                         return Err(invalid("A selection is already made, aborting"));
                     }
-                    log(&format!("Current selection [x, y, w, h]: {x} {y} {w} {h}"));
+                    log(Message::Log(&format!("Current selection [x, y, w, h]: {x} {y} {w} {h}")));
                 } else {
                     let [x, y, w, h] = args else {
                         return Err(invalid("Please specify x, y, w and h, aborting"));
@@ -542,7 +781,8 @@ impl Session {
                 };
                 self.geometry_image()?.fill_pixels(i64::from(level), area)?;
             }
-            ("exit", []) => return Ok(false),
+            ("exit", []) => {}
+
             ("stack", [sequence, tail @ ..]) => self.stack(sequence, tail, &mut log)?,
             ("preprocess", [sequence, tail @ ..]) => self.preprocess(sequence, tail, &mut log)?,
             ("convert", [base, args @ ..]) => {
@@ -580,7 +820,7 @@ impl Session {
                     self.debayer_config(),
                     format,
                 )?;
-                log(&format!("Conversion succeeded, {count} file(s) created"));
+                log(Message::Log(&format!("Conversion succeeded, {count} file(s) created")));
             }
             ("register", [sequence, tail @ ..]) => self.register(sequence, tail, &mut log)?,
             ("seqextract_ha" | "seqextract_haoiii", [name, args @ ..]) => {
@@ -599,14 +839,263 @@ impl Session {
                     }
                 }
                 let path = input_sequence(self.directory.join(name));
-                crate::cfa::extract_sequence(&path, &Sequence::open(&path)?, prefix, dual)?;
+                crate::cfa::extract_sequence(
+                    &path,
+                    &Sequence::open(&path)?,
+                    &self.phase_options(),
+                    prefix,
+                    dual,
+                )?;
+            }
+            ("stat", []) => {
+                let image = self.image.as_ref().ok_or_else(|| {
+                    invalid("This command cannot be applied on a sequence.")
+                })?;
+                let nplane = image.channels();
+                let mut lines = Vec::with_capacity(nplane);
+                for layer in 0..nplane {
+                    let Ok(stat) = crate::stats::statistics(image, layer, self.selection) else {
+                        log(Message::Log("Error: statistics computation failed."));
+                        return Err(invalid("'stat'."));
+                    };
+                    let name = match (layer, nplane) {
+                        (0, 1) => "B&W",
+                        (0, _) => "Red",
+                        (1, _) => "Green",
+                        _ => "Blue",
+                    };
+                    lines.push(format!(
+                        "{name} layer: Mean: {:.1}, Median: {:.1}, Sigma: {:.1}, AvgDev: {:.1}, Min: {:.1}, Max: {:.1}",
+                        stat.display(stat.mean),
+                        stat.display(stat.median),
+                        stat.display(stat.sigma),
+                        stat.display(stat.avg_dev),
+                        stat.display(stat.min),
+                        stat.display(stat.max)
+                    ));
+                }
+                for line in lines {
+                    log(Message::Log(&line));
+                }
+            }
+            ("bg", []) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid("'bg'."))?;
+                let mut lines = Vec::new();
+                for layer in 0..image.channels() {
+                    let Ok(stat) = crate::stats::statistics(image, layer, self.selection) else {
+                        log(Message::Log("Error: statistics computation failed."));
+                        return Err(invalid("'bg'."));
+                    };
+                    let (us_bg, bg) = if image.bitpix() > 0 {
+                        (
+                            crate::stats::round_to_word(stat.median),
+                            stat.median / stat.norm_value,
+                        )
+                    } else {
+                        (
+                            crate::stats::float_to_ushort_range(stat.median as f32),
+                            stat.median,
+                        )
+                    };
+                    lines.push(format!(
+                        "Background value (channel: #{layer}): {us_bg} ({})",
+                        fmt_e3(bg)
+                    ));
+                }
+                for line in lines {
+                    log(Message::Log(&line));
+                }
+            }
+            ("bgnoise", []) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid("'bgnoise'."))?;
+                log(Message::Log("Noise standard deviation: calculating..."));
+                let mut lines = Vec::new();
+                for layer in 0..image.channels() {
+                    let Ok(stat) = crate::stats::statistics(image, layer, None) else {
+                        log(Message::Log("Error: statistics computation failed."));
+                        return Err(invalid("'bgnoise'."));
+                    };
+                    let line = if image.bitpix() > 0 {
+                        format!(
+                            "Background noise value (channel: #{layer}): {:.3} ({})",
+                            stat.bgnoise,
+                            fmt_e3(stat.bgnoise / stat.norm_value)
+                        )
+                    } else {
+                        format!(
+                            "Background noise value (channel: #{layer}): {:.3} ({})",
+                            stat.bgnoise * crate::stats::USHRT_MAX_DOUBLE,
+                            fmt_e3(stat.bgnoise)
+                        )
+                    };
+                    lines.push(line);
+                }
+                for line in lines {
+                    log(Message::Log(&line));
+                }
+                // `noise()` schedules `end_noise` (and therefore its
+                // "Execution time" line) through `siril_add_idle`, which the
+                // headless CLI never dispatches, so nothing else is printed.
+            }
+            ("entropy", []) => {
+                let image = self.image.as_ref().ok_or_else(|| {
+                    invalid("This command cannot be applied on a sequence.")
+                })?;
+                let mut e = 0.0f32;
+                for layer in 0..image.channels() {
+                    e += crate::stats::entropy(image, layer, self.selection)? as f32;
+                }
+                log(Message::Log(&format!("Entropy: {e:.3}")));
+            }
+            ("histo", [channel]) => {
+                let image = self.image.as_ref().ok_or_else(|| {
+                    invalid("This command cannot be applied on a sequence.")
+                })?;
+                let layer = channel.parse::<usize>().unwrap_or(usize::MAX);
+                if layer > 3 {
+                    return Err(invalid("'histo'."));
+                }
+                let (_, bins) = crate::stats::histogram(image, layer)
+                    .map_err(|_| invalid("'histo'."))?;
+                let clayer = if image.channels() == 1 {
+                    "bw"
+                } else {
+                    match layer {
+                        0 => "red",
+                        1 => "green",
+                        _ => "blue",
+                    }
+                };
+                let filename = format!("histo_{clayer}.dat");
+                let path = self.directory.join(&filename);
+                let mut contents = String::new();
+                for i in 0..=usize::from(u16::MAX) {
+                    let count = bins.get(i).copied().unwrap_or(0);
+                    contents.push_str(&format!("{i} {count}\n"));
+                }
+                std::fs::write(&path, contents)?;
+                log(Message::Log(&format!(
+                    "The file {} has been created for the {clayer} layer.",
+                    path.display()
+                )));
+            }
+            ("cdg", []) => {
+                let image = self.image.as_ref().ok_or_else(|| {
+                    invalid("This command cannot be applied on a sequence.")
+                })?;
+                match crate::stats::find_centre(image) {
+                    Ok((x, y)) => log(Message::Log(&format!(
+                        "Center of gravity coordinates are ({x:.3}, {y:.3})"
+                    ))),
+                    Err(crate::stats::CentreError::NoImage) => {
+                        log(Message::Log("[no image] "));
+                        return Err(invalid("'cdg'."));
+                    }
+                    Err(crate::stats::CentreError::NotEnoughPixels(count)) => {
+                        log(Message::Log(&format!("[Not enough pixels. Found {count}, require 50] ")));
+                        return Err(invalid("'cdg'."));
+                    }
+                }
+            }
+            ("visu", [low, high]) => {
+                if self.image.is_none() {
+                    return Err(invalid("This command cannot be applied on a sequence."));
+                }
+                let low = low.parse::<i64>().unwrap_or(0);
+                let high = high.parse::<i64>().unwrap_or(0);
+                if high > i64::from(u16::MAX) || low < 0 {
+                    log(Message::Log(&format!(
+                        "Values must be positive and less than {}.",
+                        u16::MAX
+                    )));
+                    return Err(invalid("'visu'."));
+                }
+            }
+            ("clear", []) => {}
+            ("ls", args) => {
+                let path = match args.first() {
+                    Some(arg) if arg.is_empty() => {
+                        log(Message::Log(&format!("Cannot list files in {arg}")));
+                        return Err(invalid("'ls'."));
+                    }
+                    Some(arg) if arg.starts_with('/') || arg.starts_with('~') => {
+                        PathBuf::from(arg.trim_start_matches('~'))
+                    }
+                    Some(arg) => self.directory.join(arg),
+                    None => self.directory.clone(),
+                };
+                let Ok(entries) = std::fs::read_dir(&path) else {
+                    log(Message::Log("Siril cannot open the directory."));
+                    return Err(invalid("'ls'."));
+                };
+                let mut names = entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                let mut lines = Vec::new();
+                for name in names {
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let metadata = std::fs::symlink_metadata(path.join(&name));
+                    let Ok(metadata) = metadata else {
+                        break;
+                    };
+                    let file_type = metadata.file_type();
+                    if file_type.is_symlink() {
+                        lines.push(format!("Link: {name}"));
+                        continue;
+                    }
+                    if file_type.is_dir() {
+                        lines.push(format!("Directory: {name}"));
+                        continue;
+                    }
+                    let Some(ext) = name.rsplit_once('.').map(|(_, ext)| ext) else {
+                        continue;
+                    };
+                    match crate::commands::file_type_for_extension(ext) {
+                        Some(crate::commands::FileType::Sequence) => {
+                            lines.push(format!("Sequence: {name}"))
+                        }
+                        Some(crate::commands::FileType::Fits) => {
+                            lines.push(format!("Image: {name}"))
+                        }
+                        Some(crate::commands::FileType::Other) => {
+                            lines.push(format!("Image: {name}"))
+                        }
+                        None if ext.starts_with("seq") => {
+                            lines.push(format!("Sequence: {name}"))
+                        }
+                        None => {}
+                    }
+                }
+                for line in lines {
+                    log(Message::Log(&line));
+                }
+                log(Message::Log("********* END OF THE LIST *********"));
+            }
+            ("help", []) => {
+                log(Message::Log("********* LIST OF AVAILABLE COMMANDS *********"));
+                for command in crate::commands::COMMANDS {
+                    log(Message::Log(command.usage));
+                }
+                log(Message::Log("********* END OF THE LIST *********"));
             }
             (
                 "cd" | "load" | "save" | "close" | "requires" | "stack" | "preprocess" | "register"
                 | "exit" | "set16bits" | "set32bits" | "convert" | "rmgreen" | "fmedian"
                 | "fixbanding" | "neg" | "log" | "asinh" | "mtf" | "threshlo" | "threshhi"
                 | "thresh" | "fmul" | "fdiv" | "iadd" | "isub" | "imul" | "idiv" | "addmax"
-                | "fill2" | "split" | "new" | "setext" | "setcpu" | "setmem" | "setref",
+                | "fill2" | "split" | "new" | "setext" | "setcpu" | "setmem" | "setref" | "stat"
+                | "bg" | "bgnoise" | "entropy" | "histo" | "cdg" | "visu" | "help"
+                | "clear",
                 _,
             ) => {
                 return Err(invalid(format!("invalid arguments for {command}")));
@@ -617,7 +1106,69 @@ impl Session {
                 )));
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// `com.pref.debayer` as seen by the CFA commands.
+    fn phase_options(&self) -> crate::cfa::PhaseOptions {
+        crate::cfa::PhaseOptions {
+            use_bayer_header: self.use_bayer_header,
+            pattern: self.bayer_pattern as usize,
+            roworder_top_down: self.roworder_top_down,
+            x_offset: self.bayer_offset[0],
+            y_offset: self.bayer_offset[1],
+        }
+    }
+
+    /// `get_bayer_pattern()` logging: the pattern note then `Filter Pattern`.
+    fn log_pattern(
+        &self,
+        image: &FitsImage,
+        mut log: impl FnMut(Message),
+    ) -> io::Result<[usize; 4]> {
+        let options = self.phase_options();
+        let (name, note) = crate::cfa::select_pattern(image, &options)?;
+        match note {
+            Some(crate::cfa::PatternNote::MissingInHeader) => {
+                log(Message::Log("No Bayer pattern found in the header file."));
+            }
+            Some(crate::cfa::PatternNote::Overridden { header, settings }) => {
+                log(Message::Log(&format!(
+                    "Bayer pattern found in header ({header}) is different from Bayer pattern in settings ({settings}). Overriding settings."
+                )));
+            }
+            None => {}
+        }
+        log(Message::Log(&format!("Filter Pattern: {name}")));
+        crate::cfa::tile(image, &options)
+    }
+
+    /// `save1fits16()`/`save1fits32()`: write `image` and log the saved name.
+    fn save_fits(image: &FitsImage, name: &str, path: &Path, mut log: impl FnMut(Message)) -> io::Result<()> {
+        image.save_processed_image(path, true)?;
+        log(Message::Log(&format!(
+            "Saving FITS: file {name}, {} layer(s), {}x{} pixels",
+            image.channels(),
+            image.width(),
+            image.height()
+        )));
+        Ok(())
+    }
+
+    /// Stem of the loaded image, i.e. `basename(remove_ext_from_filename())`.
+    fn image_stem(&self) -> io::Result<String> {
+        let name = self
+            .image_name
+            .as_deref()
+            .ok_or_else(|| invalid("no image is loaded"))?;
+        let stem = Path::new(name)
+            .file_name()
+            .map(|file| file.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.to_string());
+        Ok(Path::new(&stem)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or(stem))
     }
 
     fn geometry_image(&mut self) -> io::Result<&mut FitsImage> {
@@ -630,7 +1181,7 @@ impl Session {
         &mut self,
         name: &str,
         args: &[String],
-        mut log: impl FnMut(&str),
+        mut log: impl FnMut(Message),
     ) -> io::Result<()> {
         let path = input_sequence(self.directory.join(name));
         let seq = Sequence::open(&path)?;
@@ -728,11 +1279,14 @@ impl Session {
             output_fitseq,
         };
         let (result, map) = preprocess_sequence(&path, &seq, calibration, prefix, opts)?;
-        map.log(&mut log);
-        log(&format!(
+        {
+            let mut emit = |message: &str| log(Message::Log(message));
+            map.log(&mut emit);
+        }
+        log(Message::Log(&format!(
             "Saved {}",
             result.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        )));
         Ok(())
     }
 
@@ -740,7 +1294,7 @@ impl Session {
         &mut self,
         name: &str,
         args: &[String],
-        mut log: impl FnMut(&str),
+        mut log: impl FnMut(Message),
     ) -> io::Result<()> {
         let mut shift_only = false;
         let mut drizzle = false;
@@ -810,10 +1364,10 @@ impl Session {
                 path.clone()
             };
             result.sequence.save(&seq_out, true)?;
-            log(&format!(
+            log(Message::Log(&format!(
                 "Registration finished. {} frame(s) skipped.",
                 result.rejected
-            ));
+            )));
         } else {
             let result = registration::global_star_resampled_sequence(
                 &path,
@@ -824,7 +1378,7 @@ impl Session {
                 drizzle,
                 |_, _| true,
             )?;
-            log(&format!(
+            log(Message::Log(&format!(
                 "Registration finished. {} registered, {} skipped. Saved {}.",
                 result.accepted,
                 result.rejected,
@@ -833,12 +1387,12 @@ impl Session {
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
-            ));
+            )));
         }
         Ok(())
     }
 
-    fn stack(&mut self, name: &str, args: &[String], mut log: impl FnMut(&str)) -> io::Result<()> {
+    fn stack(&mut self, name: &str, args: &[String], mut log: impl FnMut(Message)) -> io::Result<()> {
         let path = input_sequence(self.directory.join(name));
         let sequence = Sequence::open(&path)?;
         let (method, mut flags) = match args.split_first() {
@@ -914,7 +1468,7 @@ impl Session {
                     if method == Method::Average && normalization != Normalization::None {
                         weighted = true;
                     } else {
-                        log("Weighting requires average stacking with normalization; ignoring.");
+                        log(Message::Log("Weighting requires average stacking with normalization; ignoring."));
                     }
                 }
                 flag if flag.starts_with("-norm=") => {
@@ -927,7 +1481,7 @@ impl Session {
                             _ => return Err(invalid("unknown normalization mode")),
                         };
                     } else {
-                        log("Normalization is not allowed for this method; ignoring.");
+                        log(Message::Log("Normalization is not allowed for this method; ignoring."));
                     }
                 }
                 flag if flag.starts_with("-filter-") => {
@@ -1003,7 +1557,7 @@ impl Session {
             },
             |progress| {
                 if progress.done == progress.total {
-                    log(&format!("Integration of {} images", progress.total));
+                    log(Message::Log(&format!("Integration of {} images", progress.total)));
                 }
                 true
             },
@@ -1132,6 +1686,50 @@ fn tokenize(line: &str) -> io::Result<Vec<String>> {
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
+
+/// C `printf("%.3e", x)` formatting.
+fn fmt_e3(x: f64) -> String {
+    if !x.is_finite() {
+        return if x.is_nan() {
+            "nan".to_string()
+        } else if x > 0.0 {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        };
+    }
+    let raw = format!("{x:.3e}");
+    let (mantissa, exponent) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    format!(
+        "{}e{}{:02}",
+        mantissa,
+        if exponent < 0 { '-' } else { '+' },
+        exponent.unsigned_abs()
+    )
+}
+
+/// `show_time_msg()` from gui/progress_and_log.c
+fn show_time_msg(log: &mut impl FnMut(Message), message: &str, elapsed: std::time::Duration) {
+    let diff = elapsed.as_secs_f64();
+    if diff >= 3600.0 {
+        let hour = diff as i64 / 3600;
+        let sec = diff as i64 % 3600;
+        log(Message::Log(&format!(
+            "{message}: {hour} h {:02} min {:02} s.",
+            sec / 60,
+            sec % 60
+        )));
+    } else if diff >= 60.0 {
+        let sec = diff as i64;
+        log(Message::Log(&format!("{message}: {} min {:02} s.", sec / 60, sec % 60)));
+    } else if diff < 1.0 {
+        log(Message::Log(&format!("{message}: {:.2} ms.", diff * 1.0e3)));
+    } else {
+        log(Message::Log(&format!("{message}: {:.2} s.", diff)));
+    }
+}
+
 fn unsupported(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message.into())
 }

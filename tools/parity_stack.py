@@ -686,6 +686,10 @@ def suites_for(suite):
             if rgb:
                 cases.extend(PIXEL_SPLIT_COMMANDS)
             yield "pixel-" + label, pixel_fixture, (bitpix, rgb), cases
+    if suite in ("stats", "all"):
+        yield "stats-family", extra.stats_fixture, (write_fit,), ["stats-log", "histograms", "histo-byte8"]
+    if suite in ("cfa", "all"):
+        yield "cfa-family", extra.cfa_fixture, (write_fit,), ["cfa-log", "cfa-files"]
     if suite in ("registration", "all"):
         for method in REGISTRATION_METHODS:
             yield f"registration-{method}", registration_fixture, (method,), registration_cases(method)
@@ -976,6 +980,143 @@ def fixbanding_rotation_check(source, cmd, reference, candidate):
     }
 
 
+CFA_METADATA_KEYS = ("BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "XPIXSZ", "YPIXSZ", "XBINNING",
+                     "YBINNING", "FILTER", "OBJECT", "BAYERPAT", "XBAYROFF", "YBAYROFF", "ROWORDER")
+
+
+def cfa_products(directory):
+    return sorted(path.name for path in directory.glob('*.fit'))
+
+
+def cfa_comparison(old, new, candidate, reference, prefix):
+    """Compare every product of `split_cfa`, `extract_*` and `grey_flat`."""
+    candidate_run = stats_invocation(candidate, new, "stack.ssf")
+    reference_run = stats_invocation(reference, old, "stack.ssf", reference=True, prefix=prefix)
+    directories = [str(new.resolve()), str(old.resolve())]
+    if prefix:
+        directories += [wsl_path(prefix, new.resolve()), wsl_path(prefix, old.resolve())]
+    reference_lines = normalised_log(reference_run.stdout, directories)
+    candidate_lines = normalised_log(candidate_run.stdout, directories)
+    old_names, new_names = cfa_products(old), cfa_products(new)
+    result = {
+        "cfa-log": {"pass": reference_lines == candidate_lines
+                    and reference_run.returncode == candidate_run.returncode == 0,
+                    "exit_code": [reference_run.returncode, candidate_run.returncode],
+                    "reference": reference_lines, "candidate": candidate_lines},
+        "cfa-files": {"pass": old_names == new_names,
+                      "reference": old_names, "candidate": new_names},
+    }
+    for name in sorted(set(old_names) & set(new_names)):
+        reference_image = read_fit(old / name)
+        candidate_image = read_fit(new / name)
+        layout = [reference_image[0], candidate_image[0]]
+        if reference_image[0] == candidate_image[0]:
+            # `grey_flat` on a flat whose centre third holds no CFA quartet
+            # divides by a zero count upstream, so both sides hold NaN there.
+            different = sum(a != b and not (math.isnan(a) and math.isnan(b))
+                            for a, b in zip(reference_image[2], candidate_image[2]))
+        else:
+            different = None
+        metadata = {key: [reference_image[1].get(key), candidate_image[1].get(key)]
+                    for key in CFA_METADATA_KEYS
+                    if reference_image[1].get(key) != candidate_image[1].get(key)}
+        result[name] = {"pass": layout[0] == layout[1] and different == 0 and not metadata,
+                        "layout": layout, "different_pixels": different,
+                        "metadata_differences": metadata}
+    return result
+
+
+def cfa_candidate(directory, candidate):
+    return {"cfa-log": {"candidate": stats_invocation(candidate, directory, "stack.ssf").stdout},
+            "cfa-files": {"candidate": cfa_products(directory)}}
+
+
+TIMING = re.compile(r"^(log: )?(Execution time|Total execution time): .*$")
+EPOCH = re.compile(r"^[0-9]{9,11}: running command ")
+SUPPORTED = "log: Supported file types: "
+
+
+def normalised_log(text, directories):
+    """Drop the oracle-only, timing and absolute-path noise from a log stream."""
+    lines = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if not line:
+            continue
+        if EPOCH.match(line) or TIMING.match(line) or line == "Script thread exiting":
+            continue
+        for directory in directories:
+            line = line.replace(directory, "<dir>")
+        line = line.replace("\\", "/")
+        if line.startswith(SUPPORTED):
+            line = SUPPORTED + "<supported>"
+        lines.append(line)
+    return lines
+
+
+def stats_invocation(exe, directory, script, reference=False, prefix=None):
+    args, env = isolated_invocation(exe, directory, prefix)
+    sep = "/" if prefix else os.sep
+    where = wsl_path(prefix, directory) if prefix else str(directory)
+    if (directory / "fixture.conf").is_file():
+        args += ["-i", where + sep + "fixture.conf"]
+        env["OMP_NUM_THREADS"] = "1"
+    # Both sides read a private, empty configuration directory, so the default
+    # `writeinitfile()` values are used and no `Loading init file` line differs.
+    args += ["-d", where, "-s", where + sep + script]
+    result = subprocess.run(args, cwd=directory, env=env, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace", timeout=300)
+    return result
+
+
+def stats_histograms(directory):
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.glob("histo_*.dat"))}
+
+
+def stats_candidate(directory, candidate):
+    candidate_run = stats_invocation(candidate, directory, "stack.ssf")
+    return {"stats-log": {"candidate": candidate_run.stdout},
+            "histograms": {"candidate": stats_histograms(directory)}}
+
+
+def stats_comparison(old, new, candidate, reference, prefix):
+    """Compare the `stat` command family: log streams plus `histo` data files."""
+    candidate_run = stats_invocation(candidate, new, "stack.ssf")
+    reference_run = stats_invocation(reference, old, "stack.ssf", reference=True, prefix=prefix)
+    directories = [str(new.resolve()), str(old.resolve())]
+    if prefix:
+        directories += [wsl_path(prefix, new.resolve()), wsl_path(prefix, old.resolve())]
+    reference_lines = normalised_log(reference_run.stdout, directories)
+    candidate_lines = normalised_log(candidate_run.stdout, directories)
+    histograms = stats_histograms(old) == stats_histograms(new)
+    result = {
+        "stats-log": {"pass": reference_lines == candidate_lines
+                      and reference_run.returncode == candidate_run.returncode == 0,
+                      "exit_code": [reference_run.returncode, candidate_run.returncode],
+                      "reference": reference_lines, "candidate": candidate_lines},
+        "histograms": {"pass": histograms,
+                       "reference": stats_histograms(old), "candidate": stats_histograms(new)},
+    }
+    reference_byte8 = stats_invocation(reference, old, "byte8.ssf", reference=True, prefix=prefix)
+    candidate_byte8 = stats_invocation(candidate, new, "byte8.ssf")
+    data = new / "histo_bw.dat"
+    lines = data.read_text(encoding="utf-8").splitlines() if data.is_file() else []
+    # `histo` aborts the pinned build on 8-bit images (256-bin GSL histogram read
+    # up to bin 65535). Rust keeps the documented 65536-line output and zero-fills
+    # the undefined tail; `wsl.exe --exec` reports SIGABRT as 134, a native run as -6.
+    result["histo-byte8"] = {
+        "pass": False,
+        "reference_exit": reference_byte8.returncode,
+        "candidate_exit": candidate_byte8.returncode,
+        "candidate_lines": len(lines),
+        "candidate_tail": lines[-1] if lines else None,
+        "documented_output": (candidate_byte8.returncode == 0 and len(lines) == 65536
+                              and bool(lines) and lines[-1].startswith("65535 0")),
+        "approved_deviation": "histo-byte8-upstream-gsl-abort",
+    }
+    return result
+
+
 def camera_codec_digest(candidate):
     module = candidate.with_name("siril-camera-codecs-v1.dll")
     return hashlib.sha256(module.read_bytes()).hexdigest() if module.is_file() else None
@@ -984,7 +1125,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "dark", "geometry", "pixel", "denoise", "registration", "formats", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "dark", "geometry", "pixel", "denoise", "registration", "formats", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1065,6 +1206,24 @@ def main():
                         group[name] = cli_compare(name, old, new, cli_run(reference, old, name, prefix), candidate_run)
                     else:
                         group[name] = {"candidate": candidate_run}
+                    continue
+                if generate is extra.cfa_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    if reference:
+                        group.update(cfa_comparison(old, new, candidate, reference, prefix))
+                    else:
+                        group.update(cfa_candidate(new, candidate))
+                    continue
+                if generate is extra.stats_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    if reference:
+                        group.update(stats_comparison(old, new, candidate, reference, prefix))
+                    else:
+                        group.update(stats_candidate(new, candidate))
                     continue
                 candidate_run = run(candidate, new, cases, expected_error=error,
                                     keep_failure=keep_failure, shipped=bool(script))

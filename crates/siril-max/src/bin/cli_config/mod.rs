@@ -6,7 +6,7 @@ use siril_core::script::SessionOptions;
 use std::{
     collections::BTreeMap,
     env,
-    fs::File,
+    fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -15,36 +15,128 @@ const MAX_CONFIG: u64 = 1024 * 1024;
 
 pub(super) struct Config {
     pub options: SessionOptions,
+    /// Path used by the next `writeinitfile()` (upstream `com.initfile`).
+    pub initfile: Option<PathBuf>,
+    /// Set when an existing file was read successfully.
     pub loaded: Option<PathBuf>,
 }
 
 impl Config {
-    pub fn load(explicit: Option<PathBuf>) -> Self {
-        let fallback = env::var_os("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if cfg!(windows) {
-                    env::var_os("APPDATA")
-                } else {
-                    env::var_os("HOME")
-                        .map(|home| PathBuf::from(home).join(".config").into_os_string())
-                }
-            })
-            .map(|dir| PathBuf::from(dir).join("siril").join("siril.config"));
-        for path in explicit.into_iter().chain(fallback) {
-            if let Ok(options) = read_config(&path) {
-                return Self {
+    /// Port of `checkinitfile()`: the file given with `-i` is tried first, then
+    /// the default location, which is created (and written with the defaults)
+    /// when it does not exist yet.
+    pub fn open(explicit: Option<PathBuf>) -> io::Result<Self> {
+        if let Some(path) = &explicit {
+            if let Ok(options) = read_config(path) {
+                return Ok(Self {
                     options,
-                    loaded: Some(path),
-                };
+                    initfile: Some(path.clone()),
+                    loaded: Some(path.clone()),
+                });
             }
         }
-        Self {
-            options: SessionOptions::default(),
-            loaded: None,
+        let Some(default) = default_path() else {
+            return Ok(Self {
+                options: SessionOptions::default(),
+                initfile: explicit,
+                loaded: None,
+            });
+        };
+        if !default.exists() {
+            // `g_file_test(config_file)` is FALSE here, so the directory is
+            // (re)created and reported even when it already exists.
+            let dir = default.parent().unwrap_or(&default);
+            fs::create_dir_all(dir).map_err(|error| {
+                eprintln!("Failed to create config dir {}!", dir.display());
+                error
+            })?;
+            eprintln!("Created config dir {}", dir.display());
         }
+        let mut config = Self {
+            options: SessionOptions::default(),
+            initfile: Some(default.clone()),
+            loaded: None,
+        };
+        match read_config(&default) {
+            Ok(options) => {
+                config.options = options;
+                config.loaded = Some(default);
+            }
+            // The file does not exist (or is unreadable): write the defaults.
+            Err(_) => {
+                config.options = SessionOptions::default();
+                config.save()?;
+            }
+        }
+        Ok(config)
+    }
+
+    /// Port of `writeinitfile()`: serialises the preferences we honour back to
+    /// the init file so subsequent runs read the same settings.
+    pub fn save(&self) -> io::Result<()> {
+        let Some(path) = &self.initfile else {
+            return Ok(());
+        };
+        let options = &self.options;
+        let offset = options.bayer_offset;
+        let (af, sample) = (
+            options.xtrans_af,
+            options.xtrans_sample,
+        );
+        let rect = |value: (usize, usize, usize, usize)| {
+            format!("[{}, {}, {}, {}]", value.0, value.1, value.2, value.3)
+        };
+        let body = format!(
+            "misc-settings: {{
+  check_requires = {};
+  FITS_type = {};
+}};
+             debayer-settings: {{
+  debayer_algo = {};
+  bayer_pattern = {};
+               use_bayer_header = {};
+  roworder_top_down = {};
+               x_bayer_offset = {};
+  y_bayer_offset = {};
+}};
+             prepro-settings: {{
+  xtrans_af = {};
+  xtrans_sample = {};
+}};
+",
+            options.check_requires,
+            if options.force_16bit { 0 } else { 1 },
+            options.debayer_algo,
+            options.bayer_pattern,
+            options.use_bayer_header,
+            options.roworder_top_down,
+            offset[0],
+            offset[1],
+            af.map_or_else(|| "[0, 0, 0, 0]".to_owned(), rect),
+            sample.map_or_else(|| "[0, 0, 0, 0]".to_owned(), rect),
+        );
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, body)
     }
 }
+
+/// `siril_get_config_dir()/siril/siril.config`.
+fn default_path() -> Option<PathBuf> {
+    let dir = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            if cfg!(windows) {
+                env::var_os("APPDATA")
+            } else {
+                env::var_os("HOME").map(|home| PathBuf::from(home).join(".config").into_os_string())
+            }
+        })?;
+    Some(PathBuf::from(dir).join("siril").join(CONFIG_FILE))
+}
+
+const CONFIG_FILE: &str = "siril.config";
 
 fn read_config(path: &Path) -> io::Result<SessionOptions> {
     let mut source = String::new();
