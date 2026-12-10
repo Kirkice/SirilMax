@@ -30,3 +30,4 @@ pub mod stacking;
 mod stars;
 
 pub mod stats;
+pub mod wavelets;

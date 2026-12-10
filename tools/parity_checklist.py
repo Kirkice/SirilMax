@@ -202,6 +202,27 @@ def case_row(group, name, fixture):
                 behavior = f'load FITS; write {name} through {command}'
             criterion = ('Match the normalised log stream line for line and the product name set; BMP and '
                          'NetPBM byte for byte, PNG/JPEG/TIFF on decoded samples and tags.')
+        elif fixture is stack.extra.wavelet_fixture:
+            commands = ['command/wavelet', 'command/extract', 'command/wrecons']
+            if name in ('wavelet-log', 'wavelet-files'):
+                links = ['command/load', 'command/save', *commands]
+                behavior = ('load FITS; wavelet 3 2 / 3 1 / 2 1, wrecons with equal and weighted '
+                            'coefficients, extract 3 / 2 on uint16, RGB and float32 images')
+            elif name.endswith('layer00.fit') or name.endswith('layer01.fit') or name.endswith('layer02.fit'):
+                links = ['command/load', 'command/extract']
+                behavior = f'produce {name} through extract'
+            elif '_bs_' in name:
+                links = ['command/load', 'command/wavelet', 'command/wrecons', 'command/save']
+                behavior = f'produce {name} through wavelet + wrecons'
+            elif '_lin_' in name:
+                links = ['command/load', 'command/wavelet', 'command/save']
+                behavior = f'produce {name} through the linear wavelet transform'
+            else:
+                links = ['command/load', 'command/wavelet', 'command/save']
+                behavior = f'produce {name} through wavelet'
+            criterion = ('Match the normalised log stream line for line and the product name set; every '
+                         'product FITS (transform planes, reconstructed planes and extracted layers) must '
+                         'match layout, samples and OBJECT/EXPTIME exactly.')
         elif fixture is stack.extra.seqcfa_fixture:
             producer = {'CFA': 'command/seqsplit_cfa', 'G': 'command/seqextract_green',
                         'H': 'command/seqextract_ha', 'Ha': 'command/seqextract_haoiii',

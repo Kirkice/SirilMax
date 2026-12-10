@@ -22,6 +22,9 @@ use std::{
 
 const BASELINE: [u32; 3] = [0, 99, 11];
 
+/// `PRINT_NOT_FOR_SEQUENCE` in `src/core/command.c`.
+const NOT_FOR_SEQUENCE: &str = "This command cannot be applied on a sequence.";
+
 /// A line produced while executing a script or a console command.
 #[derive(Clone, Copy, Debug)]
 pub enum Message<'a> {
@@ -368,16 +371,16 @@ impl Session {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let path = self.directory.join(&name);
+                if !path.try_exists()? {
+                    log(Message::Log(&format!("File [{name}] does not exist.")));
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
+                }
                 // close_single_image() / free_image_data() announce themselves on
                 // stdout before the new file is read.
                 log(Message::Raw("MODE: closing single image"));
                 log(Message::Raw(
                     "free_image_data() called, clearing loaded image",
                 ));
-                if !path.try_exists()? {
-                    log(Message::Log(&format!("File [{name}] does not exist.")));
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
-                }
                 let opened = crate::image_io::open(path)?;
                 if crate::commands::is_fits_extension(
                     Path::new(&name)
@@ -386,7 +389,12 @@ impl Session {
                         .unwrap_or_default(),
                 ) {
                     log(Message::Log(&format!(
-                        "Reading FITS: file {name}, {} layer(s), {}x{} pixels",
+                        "Reading FITS: file {}, {} layer(s), {}x{} pixels",
+                        // `readfits()` logs `g_path_get_basename(filename)`.
+                        Path::new(&name)
+                            .file_name()
+                            .map(|value| value.to_string_lossy())
+                            .unwrap_or_default(),
                         opened.channels(),
                         opened.width(),
                         opened.height()
@@ -713,6 +721,223 @@ impl Session {
                 let mid = mid.parse::<f32>().unwrap_or(0.0);
                 let hi = hi.parse::<f32>().unwrap_or(0.0);
                 self.geometry_image()?.mtf_stretch(lo, mid, hi)?;
+            }
+            ("wavelet", [plans, wave_type, ..]) => {
+                let plans = parse_unsigned(plans) as usize;
+                let wave_type = parse_unsigned(wave_type) as i32;
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid(NOT_FOR_SEQUENCE))?;
+                let (width, height) = (image.width(), image.height());
+                let max_plan = crate::wavelets::max_plans(width, height);
+                if plans as u64 > max_plan as u64 {
+                    log(Message::Log(&format!(
+                        "Wavelet: maximum number of plans for this image size is {max_plan}"
+                    )));
+                    return Err(invalid(format!(
+                        "Wavelet: maximum number of plans for this image size is {max_plan}"
+                    )));
+                }
+                if wave_type != crate::wavelets::TO_PAVE_LINEAR
+                    && wave_type != crate::wavelets::TO_PAVE_BSPLINE
+                {
+                    let message = format!(
+                        "Wavelet: type must be {} or {}",
+                        crate::wavelets::TO_PAVE_LINEAR,
+                        crate::wavelets::TO_PAVE_BSPLINE
+                    );
+                    log(Message::Log(&message));
+                    return Err(invalid(message));
+                }
+                let directory = crate::wavelets::temp_directory();
+                for (channel, name) in crate::wavelets::transform_names(image.channels())
+                    .into_iter()
+                    .enumerate()
+                {
+                    let path = directory.join(name);
+                    let source = image
+                        .plane(channel)
+                        .and_then(|plane| {
+                            // Float images transform their own samples; WORD images
+                            // go through `prepare_rawdata()` first.
+                            if image.bitpix() < 0 {
+                                Some(plane.iter().map(|&value| value as f32).collect())
+                            } else {
+                                Some(crate::wavelets::prepare_rawdata(plane))
+                            }
+                        })
+                        .ok_or_else(|| invalid("channel is missing"))?;
+                    let pave = crate::wavelets::transform(
+                        &source,
+                        height as usize,
+                        width as usize,
+                        plans,
+                        wave_type,
+                    );
+                    let pave = match pave {
+                        Ok(pave) => pave,
+                        Err(message) => {
+                            if message.starts_with("wavelet_transform_data: bad") {
+                                log(Message::Log(message));
+                            } else {
+                                log(Message::Raw(message));
+                            }
+                            return Err(invalid(message));
+                        }
+                    };
+                    let descriptor = crate::wavelets::WaveDescriptor::new(
+                        path.to_string_lossy(),
+                        height,
+                        width,
+                        plans,
+                        wave_type,
+                        pave,
+                    );
+                    if let Err(error) = descriptor.write(&path) {
+                        log(Message::Raw("wave_io_write: error opening file"));
+                        return Err(error);
+                    }
+                }
+            }
+            ("wrecons", coefs @ [_, ..]) => {
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid(NOT_FOR_SEQUENCE))?;
+                // `float coef[7]` upstream, filled from every argument.
+                let coefs: Vec<f32> = coefs
+                    .iter()
+                    .take(7)
+                    .map(|word| word.parse::<f64>().unwrap_or(0.0) as f32)
+                    .collect();
+                let directory = crate::wavelets::temp_directory();
+                let channels = image.channels();
+                let mut planes = Vec::with_capacity(channels);
+                for (channel, name) in crate::wavelets::transform_names(channels)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let path = directory.join(name);
+                    let descriptor = match crate::wavelets::WaveDescriptor::read(&path) {
+                        Ok(descriptor) => descriptor,
+                        Err(error) => {
+                            // Upstream prints the failure and keeps the channel as is.
+                            let message = match error.kind() {
+                                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                                    format!(
+                                        "wave_io_read: error opening file: {}\n",
+                                        path.display()
+                                    )
+                                }
+                                io::ErrorKind::InvalidData => {
+                                    "wave_io_read: wrong transform type\n".to_owned()
+                                }
+                                _ => "wave_io_read: error reading data\n".to_owned(),
+                            };
+                            log(Message::Raw(message.trim_end_matches('\n')));
+                            planes.push(image.plane(channel).map(<[f64]>::to_vec));
+                            continue;
+                        }
+                    };
+                    let lines = descriptor.lines as usize;
+                    let columns = descriptor.columns as usize;
+                    let rebuilt = crate::wavelets::build(
+                        &descriptor.data,
+                        lines,
+                        columns,
+                        descriptor.plans,
+                        &coefs,
+                    );
+                    planes.push(Some(if image.bitpix() < 0 {
+                        rebuilt.iter().map(|&value| f64::from(value)).collect()
+                    } else {
+                        crate::wavelets::reget_rawdata(&rebuilt)
+                    }));
+                }
+                let image = self.image.as_mut().unwrap();
+                for (channel, plane) in planes.into_iter().enumerate() {
+                    if let Some(values) = plane {
+                        if let Some(target) = image.plane_mut(channel) {
+                            target.copy_from_slice(&values);
+                        }
+                    }
+                }
+                image.refresh_range();
+            }
+            ("extract", [plans, ..]) => {
+                let plans = parse_unsigned(plans) as usize;
+                let image = self
+                    .image
+                    .as_ref()
+                    .ok_or_else(|| invalid(NOT_FOR_SEQUENCE))?;
+                let (width, height) = (image.width(), image.height());
+                let max_plan = crate::wavelets::max_plans(width, height);
+                if plans as u64 > max_plan as u64 {
+                    log(Message::Log(&format!(
+                        "Wavelet: maximum number of plans for this image size is {max_plan}"
+                    )));
+                    return Err(invalid(format!(
+                        "Wavelet: maximum number of plans for this image size is {max_plan}"
+                    )));
+                }
+                log(Message::Raw("progress: , 0.00%"));
+                let directory = self.directory.clone();
+                let ext = self.fits_ext.clone();
+                for plan in 0..plans {
+                    let name = format!("layer{plan:02}");
+                    log(Message::Raw(&format!(
+                        "progress: Extracting {name}..., {:.2}%",
+                        plan as f64 / plans as f64 * 100.0
+                    )));
+                    let mut layers = Vec::with_capacity(image.channels());
+                    for channel in 0..image.channels() {
+                        let plane = image.plane(channel).unwrap();
+                        let source = if image.bitpix() < 0 {
+                            plane.iter().map(|&value| value as f32).collect()
+                        } else {
+                            crate::wavelets::prepare_rawdata(plane)
+                        };
+                        let pave = crate::wavelets::transform(
+                            &source,
+                            height as usize,
+                            width as usize,
+                            plans,
+                            crate::wavelets::TO_PAVE_BSPLINE,
+                        );
+                        let pave = match pave {
+                            Ok(pave) => pave,
+                            Err(message) => {
+                                if message.starts_with("wavelet_transform_data: bad") {
+                                    log(Message::Log(message));
+                                } else {
+                                    log(Message::Raw(message));
+                                }
+                                return Err(invalid(message));
+                            }
+                        };
+                        let extracted = crate::wavelets::extract_plan(
+                            &pave,
+                            height as usize,
+                            width as usize,
+                            plan,
+                        );
+                        layers.push(if image.bitpix() < 0 {
+                            extracted.iter().map(|&value| f64::from(value)).collect()
+                        } else {
+                            crate::wavelets::reget_rawdata(&extracted)
+                        });
+                    }
+                    let mut layer = image.clone();
+                    for (channel, values) in layers.into_iter().enumerate() {
+                        if let Some(target) = layer.plane_mut(channel) {
+                            target.copy_from_slice(&values);
+                        }
+                    }
+                    layer.refresh_range();
+                    let target = output_fits_with_ext(directory.join(&name), &ext)?;
+                    Self::save_fits(&layer, &format!("{name}{ext}"), &target, &mut log)?;
+                }
             }
             ("threshlo", [lo]) => {
                 let lo = lo

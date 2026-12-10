@@ -468,3 +468,59 @@ def save_fixture(path, write_fit):
             suffix = ' 87' if command == 'savejpg' else ''
             script.append(f'{command} {name}_{command}{suffix}')
     (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')
+
+
+WAVELET_CASES = (
+    # name, bitpix, channels
+    ('mono16', 16, 1),
+    ('rgb16', 16, 3),
+    ('float32', -32, 3),
+)
+
+
+def wavelet_fixture(path, write_fit):
+    """Sources for `wavelet`, `extract` and `wrecons`.
+
+    Every case gets its own subdirectory because `extract` always writes
+    `layerNN.fit` into the current directory.  The size is large enough for
+    three plans (`maxplan = log2(min(rx, ry)) - 2`) and odd both ways so the
+    edge clamping of the à-trous smoothing is exercised on every border.
+    """
+    width, height = 64, 48
+
+    def plane(channel, seed):
+        return [(x * (13 + 6 * channel) + y * (7 + 2 * channel) + seed) % 4000 + 300
+                for y in range(height) for x in range(width)]
+
+    for name, bitpix, channels in WAVELET_CASES:
+        values = [value for channel in range(channels) for value in plane(channel, 0)]
+        if bitpix < 0:
+            values = [value / 5000.0 for value in values]
+        cards = [('SIMPLE', 'T'), ('BITPIX', str(bitpix)),
+                 ('NAXIS', '3' if channels > 1 else '2'),
+                 ('NAXIS1', str(width)), ('NAXIS2', str(height)),
+                 ('OBJECT', f"'wavelet fixture {name}'"), ('EXPTIME', '2.5')]
+        if channels > 1:
+            cards.insert(5, ('NAXIS3', '3'))
+        if bitpix == 16:
+            cards += [('BSCALE', '1'), ('BZERO', '32768')]
+            pixels = struct.pack(f'>{len(values)}h', *(value - 32768 for value in values))
+        else:
+            pixels = struct.pack(f'>{len(values)}f', *values)
+        write_fit(path / f'{name}.fit', cards, pixels)
+        (path / name).mkdir()
+
+    script = [
+        'requires 0.99.11',
+        # B3-spline transform with a reconstruction that adds every plane back.
+        'load mono16.fit', 'wavelet 3 2', 'wrecons 1 1 1', 'save wr_bs_mono16',
+        # Linear transform, then a weighted reconstruction.
+        'wavelet 3 1', 'wrecons 0.5 1.5 2 0.25', 'save wr_lin_mono16',
+        'load rgb16.fit', 'wavelet 3 2', 'save w_bs_rgb16', 'wrecons 2 1 0.5 0.25',
+        'save wr_bs_rgb16', 'wavelet 2 1', 'save w_lin_rgb16',
+        'load float32.fit', 'wavelet 3 2', 'save w_bs_float32', 'wrecons 1 1 1',
+        'save wr_bs_float32',
+    ]
+    for name, plans in (('mono16', 3), ('rgb16', 2), ('float32', 2)):
+        script += [f'cd {name}', f'load ../{name}.fit', f'extract {plans}', 'cd ..']
+    (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')
