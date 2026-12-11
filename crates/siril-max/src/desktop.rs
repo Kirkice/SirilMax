@@ -541,6 +541,8 @@ impl Workspace {
                     layer,
                     included_only,
                     minimum_pairs: 10,
+                    sigma: 5.0,
+                    roundness: 0.5,
                 };
                 if translation_only {
                     registration::global_star_translation(

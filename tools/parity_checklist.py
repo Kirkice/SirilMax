@@ -42,6 +42,20 @@ def comparison_cases(path, candidate):
         raise ValueError('comparison report is stale: the comparison harness changed')
     if report.get('fixture_sha256') != sha256(Path(stack.extra.__file__)):
         raise ValueError('comparison report is stale: the fixture generator changed')
+    if any(group.startswith('ddp-') for group in report['cases']):
+        gui = report.get('ddp_reference') or {}
+        if (not re.fullmatch('[0-9a-f]{64}', gui.get('sha256', ''))
+                or not re.fullmatch(r'siril 0\.99\.11-5a770750[0-9a-f]*', gui.get('reported_version', ''), re.I)
+                or gui.get('execution') not in ('native-gui', 'wsl-gui')):
+            raise ValueError('DDP evidence requires the pinned real GUI oracle, not the script-forbidden CLI')
+        for key, filename in [('session_harness_sha256', 'parity_session.rs'),
+                              ('console_harness_sha256', 'parity_console.py')]:
+            if report.get(key) != sha256(Path(__file__).with_name(filename)):
+                raise ValueError('DDP comparison is stale: its session or GUI oracle adapter changed')
+        basename = report.get('candidate_session_basename', '')
+        if (not re.fullmatch(r'parity-session-[0-9a-f]{16}(?:\.exe)?', basename)
+                or report.get('candidate_session_sha256') != sha256(candidate.parent / basename)):
+            raise ValueError('DDP comparison does not match its production Session adapter')
     return report['cases'], reference
 
 
@@ -92,7 +106,66 @@ def case_row(group, name, fixture):
         return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
                 'source': 'tools/parity_stack.py', 'fixture': group, 'behavior': behavior,
                 'criterion': criterion, 'status': 'not_run'}
-    elif fixture is stack.error_fixture:
+    elif fixture is stack.extra.cosmetic_fixture:
+        suffix = "_cfa" if group.endswith("-cfa") else ""
+        if name.endswith(".lst"):
+            links += ["command/find_hot"]
+        elif name.startswith("cosme_light_"):
+            links += ["command/seqcosme" + suffix]
+        elif name.startswith("cc_light_"):
+            links += ["command/seqfind_cosme" + suffix]
+        else:
+            links += ["command/load", "command/save",
+                      "command/" + ("cosme" if name == "listed" else "find_cosme") + suffix]
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/filters/cosmetic_correction.c; src/core/command.c',
+                'fixture': group, 'behavior': f'Native cosmetic correction: {group}/{name}',
+                'criterion': 'Match native defect-list bytes, or image layout, metadata and every pixel; skip excluded frames.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.sequence_commands_fixture:
+        links += ["command/link", "command/merge", "command/stackall"]
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/core/command.c; src/io/conversion.c',
+                'fixture': group, 'behavior': f'Link, concatenate all frames and stack directory sequences: {name}',
+                'criterion': 'Match source ordering, image layout, metadata and every output pixel.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.ddp_fixture:
+        links += ['command/ddp']
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/core/siril.c::ddp; src/core/arithm.c', 'fixture': group,
+                'behavior': dict(stack.extra.DDP_COMMANDS)[name],
+                'criterion': 'Real pinned GUI command entry versus the production Rust interactive Session; match pixels, format, metadata and native no-op boundaries. This is not CLI DDP execution.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.linear_match_fixture:
+        links += ['command/load', 'command/linear_match', 'command/save']
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/gui/linear_match.c; GSL 2.6 fit/linear.c', 'fixture': group,
+                'behavior': 'Reference-masked native affine matching: ' + name,
+                'criterion': 'Strict native mono/mixed-type comparison. Approved RGB correction additionally requires all planes to match separate native mono runs and an unaffected native first plane.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.seqmtf_fixture:
+        links += ['command/seqmtf', 'command/stack']
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/gui/histogram.c; src/core/processing.c', 'fixture': group,
+                'behavior': 'Selected-frame MTF, derived sequence chaining and stacking: ' + name,
+                'criterion': 'Match all selected-frame pixels, preserved current image, metadata and downstream stacks for regular/FITSEQ/SER inputs.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.advanced_filter_fixture:
+        family = group.split("-")[0]
+        links += ["command/load", "command/save", "command/" + family]
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/filters/; src/rt/; src/opencv/opencv.cpp',
+                'fixture': group, 'behavior': stack.extra.ADVANCED_COMMANDS[family][name],
+                'criterion': 'Same command on the same input: integer pixels exact, float absolute tolerance 1e-7; preserve layout and observation metadata.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.fft_fixture:
+        links += ["command/fftd", "command/ffti", "command/load", "command/save"]
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/filters/fft.c', 'fixture': group,
+                'behavior': 'Centered native FFT spectra, displayed modulus and inverse: ' + name,
+                'criterion': 'Match spectral pixels, layout, fresh metadata and DFT type/order/normalization coefficients.',
+                'status': 'not_run'}
+    elif fixture in (stack.error_fixture, stack.toning_error_fixture):
         script, diagnostic = stack.COMMAND_ERRORS[name]
         links += ['command/' + script.splitlines()[-1].split()[0].lower()]
         if script.startswith('load '):
@@ -308,6 +381,16 @@ def accepted_deviation(approval, reference, evidence):
                 and evidence.get('candidate_exit') == 0
                 and evidence.get('candidate_lines') == 65536
                 and evidence.get('documented_output') is True)
+    if approval['check'] == 'linear-match-rgb-uninitialized-count':
+        check = evidence.get('linear_match_rgb_check') or {}
+        shadows = check.get('shadow_comparisons') or []
+        return (evidence.get('metadata_differences') == {}
+                and evidence.get('pixel_tolerance') in (0, 1e-7)
+                and check.get('pass') is True
+                and (check.get('candidate_channelwise') or {}).get('pass') is True
+                and (check.get('reference_first_channel') or {}).get('pass') is True
+                and len(shadows) == 3
+                and all(shadow.get('pass') is True for shadow in shadows))
     if approval['check'] == 'xtrans-uninitialized-homo-fringe':
         fringe = evidence.get('differences_by_border_distance') or {}
         different = evidence.get('different_pixels')

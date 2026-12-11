@@ -200,6 +200,10 @@ pub struct StarOptions {
     pub layer: usize,
     pub included_only: bool,
     pub minimum_pairs: usize,
+    /// Detection threshold in background-noise standard deviations (default 5).
+    pub sigma: f64,
+    /// Minimum minor/major FWHM ratio (default 0.5).
+    pub roundness: f64,
 }
 
 /// Global Star Alignment's translation-only branch. Frames are not resampled;
@@ -256,7 +260,7 @@ pub fn global_star_translation(
     } else {
         char::from_digit(layer as u32, 10).ok_or_else(|| invalid("invalid registration channel"))?
     };
-    let anchors = stars::detect(&image, layer)?;
+    let anchors = stars::detect(&image, layer, options.sigma, options.roundness)?;
     let pairs = options.minimum_pairs;
     if anchors.len() < pairs {
         return Err(invalid("not enough stars in the reference image"));
@@ -283,7 +287,7 @@ pub fn global_star_translation(
                 "sequence frames must have equal image dimensions and channels",
             ));
         }
-        let candidates = stars::detect(&image, layer)?;
+        let candidates = stars::detect(&image, layer, options.sigma, options.roundness)?;
         let result = stars::translation(&anchors, &candidates, pairs);
         if let Some((dx, dy, inliers)) = result {
             rows[index] = star_record(
@@ -414,7 +418,7 @@ pub(crate) fn global_star_resampled_sequence(
             "the registered sequence already exists",
         ));
     }
-    let anchors = stars::detect(&image, channel)?;
+    let anchors = stars::detect(&image, channel, options.sigma, options.roundness)?;
     let minimum = options.minimum_pairs;
     if anchors.len() < minimum {
         return Err(invalid("not enough stars in the reference image"));
@@ -454,7 +458,7 @@ pub(crate) fn global_star_resampled_sequence(
                 };
                 (aligned, star_record(&anchors, (0.0, 0.0), 0, 0))
             } else {
-                let candidates = stars::detect(&frame, channel)?;
+                let candidates = stars::detect(&frame, channel, options.sigma, options.roundness)?;
                 let Some((matrix, inliers)) =
                     stars::global_transform(&anchors, &candidates, model, minimum, frame.height())
                 else {

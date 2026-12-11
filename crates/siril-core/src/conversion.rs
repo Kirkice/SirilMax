@@ -9,6 +9,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 
+mod commands;
+pub(crate) use commands::{convertraw, link, merge};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputFormat {
     Regular,
@@ -177,7 +180,7 @@ fn validate_basename(base: &str) -> io::Result<()> {
     if base.is_empty()
         || base == "."
         || base == ".."
-        || base.contains(['/', '\\', '\'', '\r', '\n'])
+        || base.contains(['/', '\\', ':', '\0', '\'', '\r', '\n'])
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

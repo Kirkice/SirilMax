@@ -183,6 +183,8 @@ fn star_alignment_writes_subpixel_offsets_and_excludes_a_failed_frame() {
         layer: 0,
         included_only: false,
         minimum_pairs: 6,
+        sigma: 5.0,
+        roundness: 0.5,
     };
     let result = global_star_translation(&path, &sequence, options, |_, _| true).unwrap();
     assert_eq!(result.rejected, 1);
@@ -292,6 +294,8 @@ fn output_collision_and_cancellation_do_not_leave_partial_registration() {
         layer: 0,
         included_only: false,
         minimum_pairs: 6,
+        sigma: 5.0,
+        roundness: 0.5,
     };
     let existing = dir.path().join("r_field_2.fit");
     fs::write(&existing, b"keep").unwrap();
@@ -317,6 +321,8 @@ fn tiny_blank_frames_do_not_generate_stars() {
         layer: 0,
         included_only: false,
         minimum_pairs: 3,
+        sigma: 5.0,
+        roundness: 0.5,
     };
     assert!(
         matches!(global_star_translation(&path, &sequence, options, |_, _| true),

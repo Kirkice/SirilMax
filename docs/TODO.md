@@ -2,6 +2,7 @@
 
 **目标**：与 **Siril 0.99.11**（`5a77075076b8cc4265639d5c5d8f87508c9c20d9`）在 CLI、脚本、算法、文件格式、元数据、错误处理及所有用户可触达 GUI 功能上达到 **100% 1:1 完全一致**（同时保持默认图像优先工作台与 `--classic-ui` 双布局）。  
 本清单逐模块核对上游源码目录（`src/core/`、`src/algos/`、`src/filters/`、`src/io/`、`src/registration/`、`src/stacking/`、`src/compositing/`、`src/opencv/`、`src/rt/`、`src/gui/`）以及 `tools/parity_inventory.py` 自动扫描的全部入口。
+本文件只保留未完成事项及剩余验收边界；完成条目移至 [DONE.md](DONE.md)，不在此保留已勾选项。
 
 ---
 
@@ -23,76 +24,45 @@
 
 ## 二、CLI / 脚本命令全量缺口
 
-> 原版 `src/core/command_list.h` 共 **118 条命令**：**65 条完全缺失**，**53 条已实现核心路径**（其中 39 条已由固定原版 CLI 脚本对照覆盖，7 条交互/会话命令已由单元测试覆盖，细节见 [DONE.md](DONE.md)）。
+> 原版 `src/core/command_list.h` 共 **118 条命令**。以下按代码路径与验证证据跟踪；编译成功、命令名出现或冒烟未崩溃，不等同于原版对齐。完整验收门禁仍见 `acceptance.json`。
 
-### 2.1 完全缺失的 72 条命令
+### 2.1 命令实现与剩余验收
 
-#### A. 拉伸、直方图与色彩处理（7 条）
-- [X] `seqmtf`（已实现并对齐）
-- [X] `histo`（已实现并对齐）
-- [X] `clahe`（已实现基础路径）
-- [X] `ddp`（待补全）
-- [X] `satu`（已实现并对齐）
-- [X] `linear_match`（待补全）
-- [X] `visu`（待补全）
+#### A. 拉伸、直方图与色彩处理（剩余 4 项）
+- [ ] `seqmtf sequencename low mid high [-prefix=]`（已接入批量 MTF、选帧及普通 FITS/FITSEQ/SER 输出；固定原版专项尚未验收）。
+- [ ] `ddp level coef sigma`（已移植核心与 Session 交互入口，保持原版脚本禁用规则；原版 GUI 批量数值对照尚未验收）。
+- [ ] `linear_match reference low high`（已接入 GSL 同序拟合与 CLI；RGB 按用户批准修正为独立通道计数，固定原版专项尚未验收）。
+- [ ] `visu low high`（已有参数校验，显示阈值状态与桌面联动待补）。
 
-#### B. 背景提取、噪声与图像增强 / 反卷积 / 频域（14 条）
-- [X] `subsky`（待补全）
-- [X] `seqsubsky`（待补全）
-- [X] `bg`（已实现）
-- [X] `bgnoise`（已实现）
-- [X] `stat`（已实现）
-- [X] `seqstat`（已实现）
-- [X] `entropy`（已实现）
-- [X] `gauss`（已实现）
-- [X] `unsharp`（已实现）
-- [X] `rl`（已实现）
-- [ ] `rgradient`（待补全）
-- [X] `wavelet`（已实现）
-- [X] `wrecons`（已实现）
-- [ ] `fftd` / `ffti`（待补全）
+#### B. 背景提取、噪声与图像增强 / 反卷积 / 频域（剩余 3 项）
+- [ ] `subsky degree`（尚未实现背景提取）。
+- [ ] `seqsubsky sequencename degree [-prefix=]`（尚未实现序列背景提取）。
+- [ ] `seqstat sequencename output [option]`（已有单通道 CSV 基础路径，原版列布局、选项与容器对照待补）。
 
-#### C. 通道拆分、提取与合成（8 条）
-- [ ] `split_cfa`
-- [ ] `seqsplit_cfa`
-- [ ] `extract`
-- [ ] `extract_Ha`
-- [ ] `extract_Green`
-- [ ] `extract_HaOIII`
-- [ ] `seqextract_Green`
-- [ ] `grey_flat`
+#### E. 坏点 / 美容修复与 X-Trans 修复（剩余 1 项）
+- [ ] `fix_xtrans`（浮点路径已有对照；整数随机抖动、机型和错误边界仍待对齐）。
 
-#### E. 坏点 / 美容修复（Cosmetic Correction）与 X-Trans 修复（10 条）
-- [ ] `find_hot`
-- [ ] `find_cosme`
-- [ ] `find_cosme_cfa`
-- [ ] `cosme`
-- [ ] `cosme_cfa`
-- [ ] `seqfind_cosme`
-- [ ] `seqfind_cosme_cfa`
-- [ ] `seqcosme`
-- [ ] `seqcosme_cfa`
-- [X] `fix_xtrans`（已实现）
-
-#### F. 星点检测、PSF、光度测量与倾斜分析（10 条）
-- [X] `findstar`（已实现）
-- [ ] `setfindstar`
-- [X] `clearstar`（已实现）
-- [X] `psf`（已实现）
+#### F. 星点检测、PSF、光度测量与倾斜分析（剩余 6 项）
+- [ ] `findstar`（现已保存检测结果，仍需原版星表与 GUI 交互对照）。
+- [ ] `psf`（现有输出遍历星表，不等同原版选区单星拟合与测光，待补）。
 - [ ] `seqpsf`
 - [ ] `setmag` / `unsetmag`
 - [ ] `setmagseq` / `unsetmagseq`
 - [ ] `tilt`
-- [X] `cdg`（已实现）
 
 #### G. 几何变换与选区（3 条）
-- [ ] `resample`
-- [ ] `rotate`
-- [ ] `seqcrop`
+- [ ] `resample factor`（基础双线性缩放已接入；其他插值、原版像素与 WCS 行为待验收）。
+- [ ] `rotate degree [-nocrop]`（基础旋转已接入；`-nocrop`、画幅及 WCS 行为尚未对齐，当前会移除 WCS）。
+- [ ] `seqcrop sequencename x y width height [-prefix=]`（普通序列基础裁切已接入；容器、输出描述符及 WCS 验收待补）。
+
+#### I. 序列管理、转换与系统命令
+- [ ] `setcompress 0/1 [-type=] [q] [hscale_factor]`（压缩 FITS 写入尚未实现）。
+- [ ] `clear` / `ls` / `help`：补齐详尽输出与平台边界对照；已有基本交互入口见 [DONE.md](DONE.md)。
+- [ ] `reloadscripts`（脚本目录扫描与桌面菜单尚未实现）。
 
 ---
 
-### 2.2 已有 24 条命令中尚未补齐的子选项与边界
+### 2.2 已实现命令的剩余子选项与边界
 
 - [ ] **`convert`**：视频转 SER、多图 HEIF 处理、符号链接（`FITS_symlink.c`）行为对齐。（`-debayer`、`-fitseq`、`-ser` 已完成并通过原版对照，见 [DONE.md](DONE.md)）
 - [ ] **`preprocess`**：
@@ -138,7 +108,6 @@
 
 ### 4.1 去马赛克（Demosaicing，`src/algos/demosaicing.c`、`src/algos/demosaicing_rtp.cpp`）
 - [ ] `BAYER_AMAZE`。
-- [x] `XTRANS`（Fujifilm 6×6 X-Trans）：已移植单遍 Markesteijn 并接入 `convert` / `preprocess`；6 项原版对照除距边缘 8–10 px 原版未初始化 `homo` 边带外全部精确一致，已批准登记为 `approved_deviation`（见 [XTRANS-PARITY.md](XTRANS-PARITY.md)）。
 - [ ] `BAYER_SUPER_PIXEL`：候选只保留完整 2×2 CFA 像素块，输出尺寸为 `floor(width/2) × floor(height/2)`，奇数边界已有单测。原版 FITS 路径使用原尺寸读取缩小后的缓冲区；不复制越界读取，差异尚未批准。
 - [ ] Bilinear、VNG、AHD、DCB、HPHD、IGV、LMMSE、RCD：扩展至更多尺寸、位深、CFA 排列和预处理组合；VNG 与 HPHD 仍需单独验证线程配置的影响。
 - [ ] 补齐头部/手动 CFA 覆盖的全部组合，包括 X-Trans 与偏移、行序交互；已有手动 Bayer 对照见 [DONE.md](DONE.md)。

@@ -115,7 +115,28 @@ DENOISE_ERRORS = {
     "green-no-image": ("rmgreen 0", "cannot be applied on a sequence"),
 }
 
-COMMAND_ERRORS = GEOMETRY_ERRORS | DENOISE_ERRORS
+ADVANCED_ERRORS = {
+    "clahe-clip": ("load source.fit\nclahe 0 8", "Clip limit must be > 0."),
+    "clahe-tile": ("load source.fit\nclahe 2 0", "Tile size must be > 0."),
+    "clahe-no-image": ("clahe 2 8", "cannot be applied on a sequence"),
+    "rl-sigma-low": ("load source.fit\nrl 0.3 0 1", "Sigma must be between [0.4, 2.0]"),
+    "rl-sigma-high": ("load source.fit\nrl 2.1 0 1", "Sigma must be between [0.4, 2.0]"),
+    "rl-corner-low": ("load source.fit\nrl 1 -0.6 1", "Corner radius boost must be between [0.5, 0.5]"),
+    "rl-corner-high": ("load source.fit\nrl 1 0.6 1", "Corner radius boost must be between [0.5, 0.5]"),
+    "rl-iterations": ("load source.fit\nrl 1 0 0", "Number of iterations must be > 0."),
+    "rl-no-image": ("rl 1 0 1", "cannot be applied on a sequence"),
+    "fft-no-image": ("fftd m p", "cannot be applied on a sequence"),
+    "fft-no-image-inverse": ("ffti m p", "cannot be applied on a sequence"),
+    "fft-invalid-pair": ("load source.fit\nffti source.fit source.fit", "There is something wrong in your files"),
+    "rgradient-no-image": ("rgradient 1 1 0 0", "cannot be applied on a sequence"),
+}
+TONE_ERRORS = {
+    "ddp-script-mode": ("load source.fit\nddp 1000 1 1", "This command cannot be used in a script: ddp"),
+    "linear-match-no-image": ("linear_match source.fit 0 1", "cannot be applied on a sequence"),
+    "seqmtf-prefix-empty": ("seqmtf light_ 0 0.25 1 -prefix=", "Missing argument to -prefix="),
+    "seqmtf-no-selection": ("seqmtf light_ 0 0.25 1", "No image selected for processing"),
+}
+COMMAND_ERRORS = GEOMETRY_ERRORS | DENOISE_ERRORS | ADVANCED_ERRORS | TONE_ERRORS
 
 
 def calibration_fixture(path, floating):
@@ -642,7 +663,118 @@ def cli_compare(name, old, new, reference_run, candidate_run):
     return result
 
 
+def toning_error_fixture(path, name):
+    if name.startswith("seqmtf-"):
+        extra.seqmtf_fixture(path, -32, False, "regular", write_fit)
+        if name == "seqmtf-no-selection":
+            (path / "light_.seq").write_text(
+                "S 'light_' 1 3 0 5 -1 3\nL 1\nI 1 0\nI 2 0\nI 3 0\n", encoding="ascii")
+    else:
+        geometry_image(path, 16, False)
+    script, _ = TONE_ERRORS[name]
+    (path / "stack.ssf").write_text(
+        f"requires 0.99.11\n{script}\nsave unexpected.fit\n", encoding="ascii")
+
+
+def linear_products(rgb):
+    names = [name for name, _ in extra.LINEAR_COMMANDS]
+    return ([extra.shadow_name(name, channel) for name in names for channel in range(3)]
+            if rgb else []) + names
+
+
+def build_session_adapter(candidate):
+    """Link a test consumer of the production library, not a new product CLI mode."""
+    source = Path(__file__).with_name("parity_session.rs")
+    libraries = list((candidate.parent / "deps").glob("libsiril_core-*.rlib"))
+    if not libraries:
+        raise ValueError("DDP core comparison requires cargo build -p siril-max --bin siril-max-cli")
+    library = max(libraries, key=lambda path: path.stat().st_mtime_ns)
+    digest = hashlib.sha256(source.read_bytes())
+    with library.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    adapter = candidate.parent / ("parity-session-" + digest.hexdigest()[:16] + (".exe" if os.name == "nt" else ""))
+    if not adapter.is_file():
+        subprocess.run(["rustc", "--edition=2024", str(source),
+                        "--extern", f"siril_core={library}", "-L", f"dependency={library.parent}",
+                        "-o", str(adapter)], check=True, timeout=30)
+    return adapter
+
+
+def ddp_core_comparison(old, new, candidate, reference, prefix, adapter, cases):
+    # The original CLI refuses ddp even in FIFO mode. Use the untouched GUI
+    # entry and the Rust interactive Session API; never label these CLI tests.
+    args, env = isolated_invocation(reference, old, prefix)
+    gui = str(reference).removesuffix("-cli")
+    args[-1] = gui
+    where = wsl_path(prefix, old) if prefix else str(old)
+    config = old / "reference.conf"
+    config.write_text("// Use upstream defaults.\n", encoding="ascii")
+    args += ["-d", where, "-i", where + "/reference.conf"]
+    driver = Path(__file__).with_name("parity_console.py").resolve()
+    native_driver = wsl_path(prefix, driver) if prefix else str(driver)
+    invocation = (prefix or []) + ["python3", native_driver, "--gui", "--xvfb",
+        "--arguments", json.dumps(args[len(prefix or []):]), "--commands-file", where + "/stack.ssf"]
+    observed = subprocess.run(invocation, cwd=old, env=env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=180)
+    if observed.returncode:
+        raise RuntimeError("Native GUI oracle failed: " + observed.stdout + observed.stderr)
+    native = json.loads(observed.stdout)
+    if native.get("error") or native["exit_code"]:
+        raise RuntimeError("Native GUI oracle failed: " + str(native))
+    candidate_run = subprocess.run([str(adapter), str(new), str(new / "stack.ssf")],
+        cwd=new, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    if candidate_run.returncode:
+        raise RuntimeError("Rust interactive Session failed: " + candidate_run.stdout + candidate_run.stderr)
+    results = {name: compare(read_fit(old / (name + ".fit")), read_fit(new / (name + ".fit")))
+               for name in cases}
+    return results, native["reference"]
+
+
+def linear_rgb_check(old, new, name):
+    baselines = [read_fit(old / (extra.shadow_name(name, channel) + ".fit")) for channel in range(3)]
+    shape, bitpix = baselines[0][0]
+    expected = ((shape + (3,), bitpix), baselines[0][1],
+                [value for baseline in baselines for value in baseline[2]])
+    candidate_image = read_fit(new / (name + ".fit"))
+    channelwise = compare(expected, candidate_image)
+    native_image = read_fit(old / (name + ".fit"))
+    size = math.prod(shape)
+    first = compare(baselines[0], ((shape, native_image[0][1]), native_image[1], native_image[2][:size]))
+    shadows = [compare(baseline, read_fit(new / (extra.shadow_name(name, channel) + ".fit")))
+               for channel, baseline in enumerate(baselines)]
+    return {"pass": channelwise["pass"] and first["pass"] and all(case["pass"] for case in shadows),
+            "candidate_channelwise": channelwise, "reference_first_channel": first,
+            "shadow_comparisons": shadows}
+
+
 def suites_for(suite):
+    if suite in ("tone", "ddp", "all"):
+        for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
+            yield (f"ddp-{bitpix}-{'rgb' if rgb else 'mono'}", extra.ddp_fixture,
+                   (bitpix, rgb, write_fit), [name for name, _ in extra.DDP_COMMANDS])
+    if suite in ("tone", "linear_match", "all"):
+        for target, reference, rgb in (
+                (8, 8, False), (16, 16, False), (-32, -32, False),
+                (-32, 16, False), (-32, 8, False), (16, -32, False), (8, -32, False),
+                (16, 16, True), (-32, -32, True), (-32, 16, True)):
+            yield (f"linear-match-{target}-{reference}-{'rgb' if rgb else 'mono'}",
+                   extra.linear_match_fixture, (target, reference, rgb, write_fit), linear_products(rgb))
+    if suite in ("tone", "seqmtf", "all"):
+        for container in ("regular", "fitseq", "ser"):
+            for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
+                if (bitpix, rgb, container) in extra.SEQMTF_UNSUPPORTED:
+                    continue
+                products = ["preserved"]
+                if container == "regular":
+                    products += [f"{prefix}light_{index:05}"
+                                 for prefix in ("mtf_", "custom_", "chain_mtf_") for index in (1, 3)]
+                products += ["default_sum", "custom_sum", "chain_sum"]
+                yield (f"seqmtf-{container}-{bitpix}-{'rgb' if rgb else 'mono'}",
+                       extra.seqmtf_fixture, (bitpix, rgb, container, write_fit), products)
+    for name in TONE_ERRORS:
+        if suite in ("tone", "all") or name.startswith(suite.replace("_", "-") + "-"):
+            yield f"error-{name}", toning_error_fixture, (name,), [name]
     if suite in ("cli", "all"):
         for name in CLI_CASES:
             yield "cli-" + name, cli_fixture, (name,), [name]
@@ -669,6 +801,134 @@ def suites_for(suite):
     if suite in ("dark", "all"):
         for variant in extra.DARK_FIXTURES:
             yield f"dark-{variant}", extra.dark_fixture, (variant, write_fit), ["pp_darklight_0001", "pp_darklight_0002"]
+    if suite in ("cosmetic", "all"):
+        for bitpix in (16, -32):
+            for mode in ("mono", "rgb", "cfa"):
+                names = ["listed", "automatic", "cosme_light_0001", "cosme_light_0003",
+                         "cc_light_0001", "cc_light_0003"]
+                if mode == "mono":
+                    names.append("detected.lst")
+                yield f"cosmetic-{bitpix}-{mode}", extra.cosmetic_fixture, (bitpix, mode, write_fit), names
+    if suite in ("sequence", "all"):
+        for bitpix in (16, -32):
+            yield f"sequence-commands-{bitpix}", extra.sequence_commands_fixture, (bitpix, write_fit), [
+                "first", "middle", "last", "linked_first", "a_stacked", "b_stacked", "joined_stacked"]
+    if suite in ("advanced", "rl", "clahe", "rgradient", "fft", "all"):
+        families = ("rl", "clahe", "rgradient") if suite in ("advanced", "all") else (suite,)
+        for family in families:
+            if family == "fft":
+                continue
+            for bitpix, rgb in ((8, False), (16, False), (16, True), (-32, False), (-32, True)):
+                width, height = (83, 97) if rgb else (96, 80)
+                label = f"{family}-{bitpix}-{'rgb' if rgb else 'mono'}"
+                yield label, extra.advanced_filter_fixture, (family, bitpix, rgb, width, height, write_fit), extra.ADVANCED_COMMANDS[family]
+            if family == "rl":
+                yield "rl-16-irregular", extra.advanced_filter_fixture, ("rl", 16, False, 83, 97, write_fit), extra.ADVANCED_COMMANDS["rl"]
+            if family == "clahe":
+                for bitpix in (16, -32):
+                    yield f"clahe-{bitpix}-tiny", extra.advanced_filter_fixture, ("clahe", bitpix, False, 6, 5, write_fit), extra.ADVANCED_COMMANDS["clahe"]
+        if suite in ("advanced", "fft", "all"):
+            for bitpix, rgb in ((8, False), (16, False), (16, True), (-32, False), (-32, True)):
+                for width, height in ((16, 12), (17, 13)):
+                    yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                           extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+            for bitpix in (16, -32):
+                for width, height in ((8, 8), (15, 11), (19, 7), (23, 5)):
+                    yield (f"fft-{bitpix}-rgb-{width}x{height}",
+                           extra.fft_fixture, (bitpix, True, width, height, "pattern", write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+            # Composite-only matrix: nested DIT/DIF with square transposition,
+            # AVX t2/n2 and t3 twiddles, and odd SSE2 radices 9, 7 and 11.
+            # Keep each group small (at most 96x80x3 samples); compare every bin,
+            # including near-zero modulus/phase, through the ordinary FITS checks.
+            for bitpix, rgb in ((16, False), (16, True), (-32, False), (-32, True)):
+                for width, height in ((32, 24), (48, 40), (96, 80), (63, 45), (77, 35)):
+                    yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                           extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+            # Prime convolutions in contiguous rows, strided columns and both
+            # axes: Bluestein (173, 179, 337) and 2/3/5-smooth Rader (193, 257).
+            # Composite axes also exercise prime children below a radix-2 DIT.
+            # Even the 173-square RGB group stays below 90,000 source samples.
+            for bitpix, rgb in ((16, False), (16, True), (-32, False), (-32, True)):
+                for width, height in ((173, 16), (16, 173), (179, 16), (16, 179),
+                                      (193, 16), (16, 193), (257, 16), (16, 257),
+                                      (337, 16), (16, 337), (173, 173),
+                                      (346, 12), (12, 386)):
+                    yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                           extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+            # Generic CT: odd semiprimes and a prime square in contiguous rows
+            # and strided columns, at both depths and with mono/RGB storage.
+            for bitpix, rgb in ((16, False), (16, True), (-32, False), (-32, True)):
+                for width, height in ((323, 2), (2, 323), (437, 2), (2, 437),
+                                      (289, 3), (3, 289)):
+                    yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                           extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+            # Mixed generic/Rader/Bluestein children, and native-selected
+            # genericbuf/4-131-524 at 68644=4*131^2. The single-axis case
+            # above 262144 also exercises the NO_FIXED_RADIX_LARGE_N cutoff.
+            for bitpix, rgb, width, height in ((16, True, 1147, 2), (-32, True, 2, 1147),
+                                               (16, False, 38021, 2), (-32, False, 2, 38021),
+                                               (16, False, 68644, 2), (-32, False, 2, 68644),
+                                               (-32, False, 266256, 1)):
+                yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                       extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                       ["modulus", "phase", "displayed", "reconstructed"])
+            for variant, width, height in (("zero", 323, 2), ("constant", 2, 289)):
+                yield (f"fft-generic-{variant}-{width}x{height}", extra.fft_fixture,
+                       (-32, False, width, height, variant, write_fit),
+                       ["modulus", "phase", "displayed", "reconstructed"])
+            # Odd small-radix powers and rectangles: odd SIMD tails, nested
+            # radix-3/9 and radix-5 children, and strided buffered columns.
+            # These are ordinary ESTIMATE plans, not forced scalar selections.
+            for bitpix, rgb in ((16, False), (16, True), (-32, False), (-32, True)):
+                for width, height in ((9, 27), (27, 3), (45, 9), (81, 9),
+                                      (125, 5), (243, 9), (36, 6)):
+                    yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                           extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+            # Native ESTIMATE selects indirect-transpose in the 191-point
+            # column child: square/empty tail, one tail, two blocks, and
+            # two blocks plus a tail. Keep the full 2D plans and every bin.
+            for bitpix, rgb, width, height in (
+                    (16, False, 191, 191), (16, True, 191, 191),
+                    (-32, False, 191, 191), (-32, True, 191, 191),
+                    (16, False, 192, 191), (-32, True, 192, 191),
+                    (16, True, 382, 191), (-32, False, 382, 191),
+                    (16, False, 383, 191), (-32, True, 383, 191)):
+                yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                       extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                       ["modulus", "phase", "displayed", "reconstructed"])
+            # Distinct vector-loop policy bits in the 17x19 generic-CT
+            # descendants; a singleton axis must normalize to rank one,
+            # while 1x1 is the native rank-zero out-of-place copy.
+            for bitpix, rgb, width, height in (
+                    (16, False, 323, 23), (16, True, 323, 23),
+                    (-32, False, 323, 23), (-32, True, 323, 23),
+                    (16, False, 1, 1), (-32, True, 1, 1),
+                    (16, True, 1, 7), (-32, False, 7, 1),
+                    (16, False, 1, 193), (-32, True, 193, 1),
+                    (-32, False, 1, 193), (16, True, 193, 1)):
+                yield (f"fft-{bitpix}-{'rgb' if rgb else 'mono'}-{width}x{height}",
+                       extra.fft_fixture, (bitpix, rgb, width, height, "pattern", write_fit),
+                       ["modulus", "phase", "displayed", "reconstructed"])
+            for variant, width, height in (("zero", 27, 3), ("constant", 9, 27)):
+                yield (f"fft-small-radix-{variant}-{width}x{height}", extra.fft_fixture,
+                       (-32, False, width, height, variant, write_fit),
+                       ["modulus", "phase", "displayed", "reconstructed"])
+            for variant in ("zero", "constant"):
+                yield f"fft-float-{variant}", extra.fft_fixture, (-32, False, 17, 13, variant, write_fit), ["modulus", "phase", "displayed", "reconstructed"]
+            for prime in (173, 193):
+                for variant in ("zero", "constant"):
+                    yield (f"fft-prime-{prime}-{variant}", extra.fft_fixture,
+                           (-32, False, prime, 3, variant, write_fit),
+                           ["modulus", "phase", "displayed", "reconstructed"])
+        for name in ADVANCED_ERRORS:
+            if suite in ("advanced", "all") or name.startswith(suite + "-"):
+                yield f"error-{name}", error_fixture, (name,), [name]
     if suite in ("geometry", "all"):
         for label, bitpix, rgb in (("uint8", 8, False), ("uint16-rgb", 16, True), ("float32", -32, False)):
             yield "geometry-" + label, geometry_fixture, (bitpix, rgb), GEOMETRY_COMMANDS
@@ -1334,7 +1594,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "satu", "gauss", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "satu", "gauss", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "cosmetic", "sequence", "advanced", "rl", "clahe", "rgradient", "fft", "tone", "ddp", "linear_match", "seqmtf", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1387,6 +1647,15 @@ def main():
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
               "fixture_sha256": hashlib.sha256(Path(extra.__file__).read_bytes()).hexdigest(),
               "cases": {}, "shipped_stages": {}}
+    session_adapter = None
+    if any(generate is extra.ddp_fixture for _, generate, _, _ in suites):
+        if not reference:
+            parser.error("DDP is verified against the real native GUI; use a reference, not candidate-only")
+        session_adapter = build_session_adapter(candidate)
+        report["candidate_session_basename"] = session_adapter.name
+        report["candidate_session_sha256"] = hashlib.sha256(session_adapter.read_bytes()).hexdigest()
+        report["session_harness_sha256"] = hashlib.sha256(Path(__file__).with_name("parity_session.rs").read_bytes()).hexdigest()
+        report["console_harness_sha256"] = hashlib.sha256(Path(__file__).with_name("parity_console.py").read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix="siril-parity-") as tmp:
         for label, generate, fixture_args, cases in suites:
             script = fixture_args[0] if generate is extra.shipped_fixture else None
@@ -1401,7 +1670,7 @@ def main():
             group = report["cases"][label] = {}
             new = Path(tmp) / (label + "-candidate")
             new.mkdir()
-            if generate is error_fixture:
+            if generate in (error_fixture, toning_error_fixture):
                 error = COMMAND_ERRORS[fixture_args[0]][1]
             elif generate is extra.seqcfa_error_fixture:
                 error = "Siril cannot split CFA channel"
@@ -1410,6 +1679,15 @@ def main():
             keep_failure = label.startswith(("format-", "camera-"))
             try:
                 generate(new, *fixture_args)
+                if generate is extra.ddp_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    results, native_gui = ddp_core_comparison(
+                        old, new, candidate, reference, prefix, session_adapter, cases)
+                    group.update(results)
+                    report["ddp_reference"] = native_gui
+                    continue
                 if generate is cli_fixture:
                     name = fixture_args[0]
                     candidate_run = cli_run(candidate, new, name)
@@ -1515,6 +1793,12 @@ def main():
                     else:
                         for name in cases:
                             try:
+                                if name.endswith(".lst"):
+                                    expected = (old / name).read_bytes()
+                                    actual = (new / name).read_bytes()
+                                    group[name] = {"pass": expected == actual,
+                                                   "reference_bytes": len(expected), "candidate_bytes": len(actual)}
+                                    continue
                                 if name.endswith(".seq"):
                                     group[name] = compare_registration(old / name, new / name, name)
                                 elif name == "selection" and generate is registration_fixture:
@@ -1534,6 +1818,19 @@ def main():
                                     reference_image = read_fit(ref_file, data)
                                     candidate_image = read_fit(new / (name + ".fit"))
                                     result = compare(reference_image, candidate_image)
+                                    if generate is extra.fft_fixture:
+                                        reference_header, candidate_header = reference_image[1], candidate_image[1]
+                                        differences = result.setdefault("metadata_differences", {})
+                                        for key in ("DFTTYPE", "DFTORD", "DFTNORM0", "DFTNORM1", "DFTNORM2"):
+                                            left, right = reference_header.get(key), candidate_header.get(key)
+                                            equal = left == right
+                                            if not equal and key.startswith("DFTNORM") and left is not None and right is not None:
+                                                equal = math.isclose(float(left), float(right), rel_tol=1e-7, abs_tol=1e-7)
+                                            if not equal:
+                                                differences[key] = [left, right]
+                                        result["pass"] &= not differences
+                                    if generate is extra.linear_match_fixture and fixture_args[2] and "_shadow_" not in name:
+                                        result["linear_match_rgb_check"] = linear_rgb_check(old, new, name)
                                     if generate is xtrans_demosaic_fixture:
                                         result["differences_by_border_distance"] = xtrans_fringe_diagnostic(
                                             reference_image, candidate_image)
@@ -1587,6 +1884,9 @@ def main():
                     group.update({name: {"pass": False, "candidate": candidate_run} for name in cases})
                 else:
                     for name in cases:
+                        if name.endswith(".lst"):
+                            group[name] = {"opened": True, "bytes": (new / name).stat().st_size}
+                            continue
                         if name.endswith(".seq"):
                             group[name] = {"opened": True, **read_registration(new / name)}
                         elif name == "selection" and generate is registration_fixture:

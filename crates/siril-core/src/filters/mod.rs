@@ -4,6 +4,11 @@
 // See docs/SIRIL-AUTHORS.txt.
 pub mod clahe;
 pub mod rl;
+pub mod geometry;
+pub mod rgradient;
+pub mod fft;
+pub mod ddp;
+pub mod linear_match;
 
 /// Single-image filters applied in place by the script commands.
 

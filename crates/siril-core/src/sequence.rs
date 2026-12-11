@@ -710,7 +710,6 @@ impl Sequence {
     pub(crate) fn regular_with_prefix(&self, prefix: &str, layers: usize) -> io::Result<Self> {
         let name = format!("{prefix}{}", self.name);
         if self.kind != Kind::Regular
-            || prefix.is_empty()
             || !sibling_prefix(&name)
             || name.contains(['\'', '\r', '\n'])
         {

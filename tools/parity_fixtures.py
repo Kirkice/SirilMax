@@ -635,3 +635,310 @@ def gauss_fixture(path, write_fit):
         for tag, command in GAUSS_COMMANDS:
             script += [f'load {name}.fit', command, f'save {stem}_{tag}']
     (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='utf-8')
+
+
+def cosmetic_fixture(path, bitpix, mode, write_fit):
+    """Native list and automatic cosmetic correction, including sparse selection."""
+    width = height = 40
+    channels = 3 if mode == "rgb" else 1
+    values = []
+    for layer in range(channels):
+        plane = [3000 + layer * 2500 + (x * 17 + y * 23) % 101
+                 + (1000 * ((x % 2) + 2 * (y % 2)) if mode == "cfa" else 0)
+                 for y in range(height) for x in range(width)]
+        plane[20 * width + 20] = 60000
+        plane[17 * width + 23] = 10
+        values.extend(plane)
+    cards = [("SIMPLE", "T"), ("BITPIX", str(bitpix)),
+             ("NAXIS", "3" if channels == 3 else "2"),
+             ("NAXIS1", str(width)), ("NAXIS2", str(height)), ("PROGRAM", "'Siril'")]
+    if channels == 3:
+        cards.insert(5, ("NAXIS3", "3"))
+    if mode == "cfa":
+        cards.append(("BAYERPAT", "'RGGB'"))
+    if bitpix < 0:
+        pixels = struct.pack(f">{len(values)}f", *(v / 65535 for v in values))
+    else:
+        cards.extend([("BSCALE", "1"), ("BZERO", "32768")])
+        pixels = struct.pack(f">{len(values)}h", *(v - 32768 for v in values))
+    write_fit(path / "source.fit", cards, pixels)
+    for index in (1, 2, 3):
+        write_fit(path / f"light_{index:04}.fit", cards, pixels)
+    (path / "light_.seq").write_text(
+        "S 'light_' 1 3 2 4 0 3\nL " + str(channels) + "\nI 1 1\nI 2 0\nI 3 1\n",
+        encoding="ascii")
+    (path / "defects.lst").write_text("P 20 19 H\nP 23 22 C\n", encoding="ascii")
+    suffix = "_cfa" if mode == "cfa" else ""
+    script = ["requires 0.99.11", "load source.fit"]
+    products = ["listed", "automatic", "cosme_light_0001", "cosme_light_0003",
+                "cc_light_0001", "cc_light_0003"]
+    if mode == "mono":
+        script += ["find_hot detected 3 3"]
+        products.append("detected.lst")
+    script += [f"cosme{suffix} defects", "save listed", "load source.fit",
+               f"find_cosme{suffix} 3 3", "save automatic",
+               f"seqcosme{suffix} light_ defects", f"seqfind_cosme{suffix} light_ 3 3"]
+    (path / "stack.ssf").write_text("\n".join(script) + "\n", encoding="ascii")
+    return products
+
+
+def sequence_commands_fixture(path, bitpix, write_fit):
+    """Exercise real links, ordered merge and directory-wide max stacking."""
+    for number, name in enumerate(("a_1", "a_2", "b_1", "b_2"), 1):
+        values = [number * 1000 + x * 7 + y * 11 for y in range(8) for x in range(8)]
+        cards = [("SIMPLE", "T"), ("BITPIX", str(bitpix)), ("NAXIS", "2"),
+                 ("NAXIS1", "8"), ("NAXIS2", "8"), ("PROGRAM", "'Siril'")]
+        if bitpix < 0:
+            pixels = struct.pack(">64f", *(v / 65535 for v in values))
+        else:
+            cards.extend([("BSCALE", "1"), ("BZERO", "32768")])
+            pixels = struct.pack(">64h", *(v - 32768 for v in values))
+        write_fit(path / (name + ".fit"), cards, pixels)
+    for name, selection in (("a_", 0), ("b_", 1)):
+        (path / (name + ".seq")).write_text(
+            f"S '{name}' 1 2 {1 + selection} 0 -1 3\nL 1\nI 1 1\nI 2 {selection}\n",
+            encoding="ascii")
+    (path / "stack.ssf").write_text(
+        "requires 0.99.11\nlink copied -out=linked\nmerge a_ b_ joined\n"
+        "load joined_00001.fit\nsave first\nload joined_00002.fit\nsave middle\n"
+        "load joined_00004.fit\nsave last\nload linked/copied_00001.fit\nsave linked_first\n"
+        "stackall max\n", encoding="ascii")
+
+
+ADVANCED_COMMANDS = {
+    'clahe': {'grid1': 'clahe 0.5 1', 'grid4': 'clahe 2 4',
+              'grid7': 'clahe 40 7', 'grid9': 'clahe 2 9'},
+    'rl': {'sigma04': 'rl 0.4 0 1', 'sigma08': 'rl 0.8 0 3',
+           'sigma115': 'rl 1.15 0 3', 'sigma12': 'rl 1.2 0 3',
+           'sigma2': 'rl 2 0 3', 'corner_minus': 'rl 1 -0.5 3',
+           'corner_plus': 'rl 1 0.5 3', 'iterations8': 'rl 1 0 8'},
+    'rgradient': {'inward': 'rgradient 35.25 31.75 1.5 0',
+                  'angular': 'rgradient 35.25 31.75 0 15',
+                  'combined': 'rgradient 35.25 31.75 0.75 -30',
+                  'outside': 'rgradient 10000 31.75 1 15'},
+}
+
+
+def advanced_filter_fixture(path, family, bitpix, rgb, width, height, write_fit):
+    channels = 3 if rgb else 1
+    values = []
+    for channel in range(channels):
+        for y in range(height):
+            for x in range(width):
+                value = 0.08 + 0.045 * x / width + 0.04 * y / height
+                value += 0.015 * math.sin(0.29 * x + 0.17 * y)
+                value += ((x * 17 + y * 29) % 31) * 0.00015
+                for xx, yy, peak, variance in [(width * .25, height * .35, .65, 4),
+                                               (width * .68, height * .60, .4, 13),
+                                               (width * .48, height * .25, .2, 20)]:
+                    value += peak * math.exp(-((x - xx) ** 2 + (y - yy) ** 2) / (2 * variance))
+                value = min(.99, value * (1 + .12 * channel))
+                values.append(value if bitpix < 0 else round(value * (255 if bitpix == 8 else 65535)))
+    cards = _stats_cards(bitpix, width, height, channels)
+    cards += [('OBJECT', "'Advanced filter fixture'"), ('EXPTIME', '17'),
+              ('DATE-OBS', "'2021-09-24T00:00:00.000'"), ('PROGRAM', "'Siril'")]
+    write_fit(path / 'source.fit', cards, _stats_pixels(bitpix, values))
+    script = ['requires 0.99.11']
+    for name, command in ADVANCED_COMMANDS[family].items():
+        script += ['load source.fit', command, 'save ' + name]
+    (path / 'stack.ssf').write_text('\n'.join(script) + '\n', encoding='ascii')
+
+
+def fft_fixture(path, bitpix, rgb, width, height, variant, write_fit):
+    channels = 3 if rgb else 1
+    values = []
+    for channel in range(channels):
+        for y in range(height):
+            for x in range(width):
+                value = (0 if variant == 'zero' else .25 if variant == 'constant' else
+                         .15 + .07 * math.sin(x * 2 * math.pi / width)
+                         + .03 * math.cos(y * 4 * math.pi / height)
+                         + ((x * 5 + y * 7) % 13) * .001)
+                value *= 1 + channel * .2
+                values.append(value if bitpix < 0 else round(value * (255 if bitpix == 8 else 65535)))
+    cards = _stats_cards(bitpix, width, height, channels)
+    cards += [('OBJECT', "'Source metadata is not inherited by spectra'"), ('EXPTIME', '17')]
+    write_fit(path / 'source.fit', cards, _stats_pixels(bitpix, values))
+    (path / 'stack.ssf').write_text(
+        'requires 0.99.11\nload source.fit\nfftd modulus phase\nsave displayed\n'
+        'ffti modulus.fit phase.fit\nsave reconstructed\n', encoding='ascii')
+
+
+# DDP is deliberately consumed by the interactive console oracle, not -s.
+DDP_COMMANDS = (
+    ('standard', 'ddp 12000 1.2 1.3'),
+    ('wide', 'ddp 24000 0.75 2.7'),
+    ('zero_level', 'ddp 0 1 1'),
+    ('max_level', 'ddp 65535 1 0.7'),
+    ('zero_coeff', 'ddp 12000 0 1.3'),
+    ('negative_coeff', 'ddp 12000 -0.5 1.3'),
+    ('zero_sigma', 'ddp 12000 1 0'),
+    ('negative_sigma', 'ddp 12000 1 -1'),
+    ('invalid_level', 'ddp 65536 1 1.3'),
+    ('negative_level', 'ddp -1 1 1.3'),
+)
+LINEAR_COMMANDS = (
+    ('full', '0 1'),
+    ('window', '0.2 0.7'),
+    ('reference_clip', '0.3 0.6'),
+    ('empty', '0.96 0.99'),
+    ('reversed', '0.8 0.2'),
+    ('degenerate', '0 1'),
+)
+SEQMTF_PIPELINE = (
+    'load source.fit',
+    'seqmtf light_ 0.08 0.35 0.92',
+    'save preserved',
+    'seqmtf light_ 0.02 0.65 0.98 -prefix=custom_',
+    'seqmtf mtf_light_ 0.03 0.6 0.97 -prefix=chain_',
+    'stack mtf_light_ sum -out=default_sum.fit',
+    'stack custom_light_ sum -out=custom_sum.fit',
+    'stack chain_mtf_light_ sum -out=chain_sum.fit',
+)
+# select/unselect operate on a loaded GUI sequence and use zero-based indices:
+# `unselect 1 1` excludes the middle frame. They are not scriptable in 0.99.11;
+# fixtures encode that identical selection directly in the input descriptor.
+SEQMTF_SELECTION_COMMANDS = ('unselect 1 1', 'select 1 1')
+SEQMTF_UNSUPPORTED = ((-32, False, 'ser'), (-32, True, 'ser'))
+
+
+def _toning_cards(bitpix, width, height, channels):
+    return _stats_cards(bitpix, width, height, channels) + [
+        ('OBJECT', "'Toning parity source'"), ('EXPTIME', '17'),
+        ('XPIXSZ', '3.8'), ('YPIXSZ', '3.8'), ('XBINNING', '1'),
+        ('YBINNING', '1'), ('DATE-OBS', "'2021-09-24T00:00:00.000'"),
+        ('PROGRAM', "'Siril'")]
+
+
+def _toning_values(bitpix, width, height, channels, frame=0):
+    scale = 1 if bitpix < 0 else 255 if bitpix == 8 else 65535
+    return [round(value * scale) if bitpix > 0 else value
+            for channel in range(channels)
+            for y in range(height) for x in range(width)
+            for value in [0.04 + ((x * 37 + y * 61 + channel * 43 + frame * 29) % 811) / 1000]]
+
+
+def ddp_fixture(path, bitpix, rgb, write_fit):
+    """Return ordered FITS basenames; stack.ssf requires the console oracle."""
+    width, height, channels = 41, 19, 3 if rgb else 1
+    values = _toning_values(bitpix, width, height, channels)
+    values[0] = 0
+    values[-1] = 1 if bitpix < 0 else 255 if bitpix == 8 else 65535
+    write_fit(path / 'source.fit', _toning_cards(bitpix, width, height, channels),
+              _stats_pixels(bitpix, values))
+    lines = ['requires 0.99.11']
+    for name, command in DDP_COMMANDS:
+        lines += ['load source.fit', command, f'save {name}']
+    (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='ascii')
+    return [name for name, _ in DDP_COMMANDS]
+
+
+def shadow_name(product, channel):
+    """Native mono evidence for the approved independent-channel RGB fit."""
+    return f'{product}_shadow_{channel}'
+
+
+def linear_match_fixture(path, target_bitpix, reference_bitpix, rgb, write_fit):
+    """Write native inputs, never expected pixels, including raw WORD references.
+
+    Native linear_match itself force-float reads WORD references for float
+    targets. Mono references have exactly the RGB reference metadata except
+    NAXIS/NAXIS3. Shadow products precede *all* UB-affected RGB operations.
+    """
+    width, height, channels = 23, 17, 3 if rgb else 1
+    size = width * height
+    target = _toning_values(target_bitpix, width, height, channels)
+    reference = []
+    scale = 1 if reference_bitpix < 0 else 255 if reference_bitpix == 8 else 65535
+    for channel in range(channels):
+        for i in range(size):
+            value = 0.1 + ((i * 73 + channel * 41) % 751) / 1000
+            reference.append(value if reference_bitpix < 0 else round(value * scale))
+    lines = ['requires 0.99.11']
+    operations = []
+    products = []
+    for name, window in LINEAR_COMMANDS:
+        source = target
+        if name == 'degenerate':
+            source = [0.25 if target_bitpix < 0 else
+                      64 if target_bitpix == 8 else 16384] * (size * channels)
+        source_name = f'{name}_source'
+        ref_name = f'{name}_reference'
+        for basename, bp, values in ((source_name, target_bitpix, source),
+                                     (ref_name, reference_bitpix, reference)):
+            write_fit(path / f'{basename}.fit', _toning_cards(bp, width, height, channels),
+                      _stats_pixels(bp, values))
+            if rgb:
+                for channel in range(3):
+                    write_fit(path / f'{basename}_c{channel}.fit',
+                              _toning_cards(bp, width, height, 1),
+                              _stats_pixels(bp, values[channel * size:(channel + 1) * size]))
+        if rgb:
+            for channel in range(3):
+                shadow = shadow_name(name, channel)
+                lines += [f'load {source_name}_c{channel}.fit',
+                          f'linear_match {ref_name}_c{channel}.fit {window}',
+                          f'save {shadow}']
+                products.append(shadow)
+        operations += [f'load {source_name}.fit',
+                       f'linear_match {ref_name}.fit {window}', f'save {name}']
+    lines += operations
+    products += [name for name, _ in LINEAR_COMMANDS]
+    (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='ascii')
+    return products
+
+
+def seqmtf_fixture(path, bitpix, rgb, container, write_fit):
+    """Return only single-image products; never feed multi-HDU FITS to read_fit.
+
+    Source payloads and descriptors are inputs, not products. SER cannot carry
+    FITS source metadata; generated SER-derived products must be checked against
+    native metadata, not the regular/FITSEQ source cards.
+    """
+    if container not in ('regular', 'fitseq', 'ser'):
+        raise ValueError(f'unknown sequence container: {container}')
+    if (bitpix, rgb, container) in SEQMTF_UNSUPPORTED:
+        raise ValueError(f'unsupported seqmtf fixture: {bitpix}, rgb={rgb}, {container}')
+    width, height, channels = 17, 19, 3 if rgb else 1
+    cards = _toning_cards(bitpix, width, height, channels)
+    frames = [_toning_values(bitpix, width, height, channels, frame) for frame in range(3)]
+    write_fit(path / 'source.fit', cards, _stats_pixels(bitpix, frames[0]))
+    if container == 'regular':
+        for index, values in enumerate(frames, 1):
+            write_fit(path / f'light_{index:05}.fit', cards, _stats_pixels(bitpix, values))
+    first, fixed, tag = (1, 5, '') if container == 'regular' else (0, 0, 'TF\n' if container == 'fitseq' else 'TS\n')
+    if container == 'fitseq':
+        # FITSEQ starts with an image primary HDU, followed by image extensions.
+        chunks = [(path / 'source.fit').read_bytes()]
+        for index in (2, 3):
+            extension = [('XTENSION', "'IMAGE   '")] + cards[1:]
+            structural_end = next(i for i, (key, _) in enumerate(extension)
+                                  if key not in ('XTENSION', 'BITPIX', 'NAXIS',
+                                                 'NAXIS1', 'NAXIS2', 'NAXIS3'))
+            extension[structural_end:structural_end] = [('PCOUNT', '0'), ('GCOUNT', '1')]
+            temporary = path / f'light_hdu_{index}.fit'
+            write_fit(temporary, extension, _stats_pixels(bitpix, frames[index - 1]))
+            chunks.append(temporary.read_bytes())
+            temporary.unlink()
+        (path / 'light_.fit').write_bytes(b''.join(chunks))
+    elif container == 'ser':
+        header = b'LUCAM-RECORDER' + struct.pack(
+            '<7I', 0, 100 if rgb else 0, 0, width, height, bitpix, 3)
+        # SER is top-down, interleaved; the corresponding FITS inputs are planar.
+        samples = [values[channel * width * height + y * width + x]
+                   for values in frames for y in range(height - 1, -1, -1)
+                   for x in range(width) for channel in range(channels)]
+        payload = bytes(samples) if bitpix == 8 else struct.pack(f'<{len(samples)}H', *samples)
+        (path / 'light_.ser').write_bytes(header.ljust(178, b'\0') + payload)
+    (path / 'light_.seq').write_text(
+        f"S 'light_' {first} 3 2 {fixed} 0 3\n{tag}L {channels}\n" +
+        ''.join(f'I {first + index} {int(index != 1)}\n' for index in range(3)),
+        encoding='ascii')
+    (path / 'stack.ssf').write_text(
+        '\n'.join(('requires 0.99.11', 'set32bits') + SEQMTF_PIPELINE) + '\n',
+        encoding='ascii')
+    products = []
+    if container == 'regular':
+        products += [f'{prefix}light_{index:05}'
+                     for prefix in ('mtf_', 'custom_', 'chain_mtf_') for index in (1, 3)]
+    return ['preserved'] + products + ['default_sum', 'custom_sum', 'chain_sum']

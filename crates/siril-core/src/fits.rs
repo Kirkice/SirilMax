@@ -99,6 +99,17 @@ impl FitsImage {
     pub fn samples_mut(&mut self) -> &mut [f64] {
         &mut self.samples
     }
+    pub fn resize_with_samples(&mut self, width: u32, height: u32, samples: Vec<f64>) {
+        self.width = width;
+        self.height = height;
+        self.samples = samples;
+        let w_str = width.to_string();
+        let h_str = height.to_string();
+        self.set_card("NAXIS1", &w_str, &w_str);
+        self.set_card("NAXIS2", &h_str, &h_str);
+        self.refresh_range();
+    }
+
 
 
     pub fn read(mut reader: impl Read) -> io::Result<Self> {

@@ -20,7 +20,12 @@ pub(crate) struct Star {
     pub fwhm_y: f64,
 }
 
-pub(crate) fn detect(image: &FitsImage, layer: usize) -> io::Result<Vec<Star>> {
+pub(crate) fn detect(
+    image: &FitsImage,
+    layer: usize,
+    sigma: f64,
+    roundness: f64,
+) -> io::Result<Vec<Star>> {
     let w = image.width() as usize;
     let h = image.height() as usize;
     let plane = image.plane(layer).ok_or_else(|| {
@@ -96,7 +101,7 @@ pub(crate) fn detect(image: &FitsImage, layer: usize) -> io::Result<Vec<Star>> {
     );
     let background = histogram_median(&samples, &mut Vec::new()) * norm;
     drop(samples);
-    let contrast = 5.0 * noise(plane, w, convert);
+    let contrast = sigma * noise(plane, w, convert);
     let threshold = (f64::from(background) + contrast) as f32;
     let radius = 10.min((w.min(h) - 1) / 2);
     let mut candidates = Vec::new();
@@ -157,7 +162,7 @@ pub(crate) fn detect(image: &FitsImage, layer: usize) -> io::Result<Vec<Star>> {
     let mut stars = Vec::new();
     let zero = if image.signed_short() { 32768.0 } else { 0.0 };
     for (x, y, background, _) in candidates {
-        if let Some(mut star) = fit_star(plane, w, x, y, radius, f64::from(background), zero) {
+        if let Some(mut star) = fit_star(plane, w, x, y, radius, f64::from(background), zero, roundness) {
             (star.x, star.y) = matching_point((star.x, star.y), h);
             stars.push(star);
             if stars.len() == 2000 {
@@ -213,6 +218,7 @@ fn fit_star(
     radius: usize,
     background: f64,
     zero: f64,
+    roundness: f64,
 ) -> Option<Star> {
     let n = radius * 2;
     let at = |i: usize, j: usize| plane[(y + radius - j) * w + x - radius + i] + zero;
@@ -271,7 +277,7 @@ fn fit_star(
         && sx > 0.0
         && sy > 0.0
         && flux > 0.0
-        && fwhm_y / fwhm_x >= 0.5
+        && fwhm_y / fwhm_x >= roundness
         && fwhm_x <= n as f64)
     {
         return None;

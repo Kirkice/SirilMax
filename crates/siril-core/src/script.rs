@@ -20,6 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod sequence_commands;
+use sequence_commands::SequenceTransform;
+
 const BASELINE: [u32; 3] = [0, 99, 11];
 
 /// `PRINT_NOT_FOR_SEQUENCE` in `src/core/command.c`.
@@ -113,6 +116,9 @@ pub struct Session {
     max_threads: usize,
     memory_ratio: f64,
     stars: Vec<crate::stars::Star>,
+    active_sequence: Option<(PathBuf, Sequence)>,
+    finder_sigma: f64,
+    finder_roundness: f64,
 }
 
 impl Session {
@@ -154,6 +160,9 @@ impl Session {
                 .unwrap_or(1),
             memory_ratio: 0.9,
             stars: Vec::new(),
+            active_sequence: None,
+            finder_sigma: 5.0,
+            finder_roundness: 0.5,
         })
     }
 
@@ -373,6 +382,12 @@ impl Session {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let path = self.directory.join(&name);
+                if path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("seq") || ext.eq_ignore_ascii_case("ser")
+                }) {
+                    self.load_active_sequence(path, &mut log)?;
+                    return Ok(());
+                }
                 if !path.try_exists()? {
                     log(Message::Log(&format!("File [{name}] does not exist.")));
                     return Err(io::Error::new(io::ErrorKind::NotFound, "file not found"));
@@ -405,6 +420,8 @@ impl Session {
                 self.image = Some(opened);
                 self.selection = None;
                 self.image_name = Some(name.clone());
+                self.active_sequence = None;
+                self.stars.clear();
                 log(Message::Raw("Loading image OK, now displaying"));
             }
             ("save", [path]) => {
@@ -621,6 +638,8 @@ impl Session {
                 self.image = None;
                 self.selection = None;
                 self.image_name = None;
+                self.active_sequence = None;
+                self.stars.clear();
             }
             ("set16bits" | "set32bits", []) => {
                 self.force_16bit = command == "set16bits";
@@ -723,6 +742,61 @@ impl Session {
                 let mid = mid.parse::<f32>().unwrap_or(0.0);
                 let hi = hi.parse::<f32>().unwrap_or(0.0);
                 self.geometry_image()?.mtf_stretch(lo, mid, hi)?;
+            }
+            ("seqmtf", [name, lo, mid, hi, args @ ..]) => {
+                let lo = parse_double(lo) as f32;
+                let mid = parse_double(mid) as f32;
+                let hi = parse_double(hi) as f32;
+                self.transform_sequence(
+                    name, args, "mtf_", SequenceTransform::Mtf,
+                    |frame| frame.mtf_stretch(lo, mid, hi), &mut log,
+                ).map_err(|error| logged(error, &mut log))?;
+            }
+            ("ddp", [level, coeff, sigma, ..]) => {
+                let level = parse_unsigned(level) as i32;
+                let coeff = parse_double(coeff) as f32;
+                let sigma = parse_double(sigma) as f32;
+                let image = self.geometry_image()
+                    .map_err(|error| logged(error, &mut log))?;
+                if !(0..=65535).contains(&level) {
+                    log(Message::Log("ddp level argument must be [0, 65535]"));
+                } else if sigma > 0.0 {
+                    crate::filters::ddp::ddp(image, level, coeff, sigma)
+                        .map_err(|error| logged(error, &mut log))?;
+                }
+            }
+            ("linear_match", [reference, low, high, ..]) => {
+                self.geometry_image()
+                    .map_err(|error| logged(error, &mut log))?;
+                let reference_path = input_fits(self.directory.join(reference));
+                let mut reference_image = FitsImage::open(&reference_path)
+                    .map_err(|error| logged(error, &mut log))?;
+                log(Message::Log(&format!(
+                    "Reading FITS: file {}, {} layer(s), {}x{} pixels",
+                    reference_path.file_name().unwrap().to_string_lossy(),
+                    reference_image.channels(), reference_image.width(), reference_image.height(),
+                )));
+                if self.image.as_ref().unwrap().bitpix() < 0 && reference_image.bitpix() > 0 {
+                    reference_image.scalar_mul(1.0)?;
+                }
+                let image = self.image.as_mut().unwrap();
+                match crate::filters::linear_match::linear_match(
+                    image, &reference_image, parse_double(low), parse_double(high),
+                ) {
+                    Ok(coefficients) => {
+                        log(Message::Log("Linear fit functions:"));
+                        for fit in coefficients {
+                            log(Message::Log(&format!(
+                                "y_0 = {} + {}*x_0 ({})",
+                                fmt_e6(fit.intercept), fmt_e6(fit.slope), fit.count,
+                            )));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                        log(Message::Log(&error.to_string()));
+                    }
+                    Err(error) => return Err(logged(error, &mut log)),
+                }
             }
             ("satu", [coeff, ..]) => {
                 let coeff = parse_double(coeff);
@@ -1060,6 +1134,8 @@ impl Session {
                     .map_err(|_| invalid("invalid number of layers"))?;
                 self.image = Some(FitsImage::new_float(w, h, channels)?);
                 self.selection = None;
+                self.active_sequence = None;
+                self.stars.clear();
             }
             ("fmedian", [kernel, amount, ..]) => {
                 let image = self.geometry_image().map_err(|e| logged(e, &mut log))?;
@@ -1120,6 +1196,38 @@ impl Session {
 
             ("stack", [sequence, tail @ ..]) => self.stack(sequence, tail, &mut log)?,
             ("preprocess", [sequence, tail @ ..]) => self.preprocess(sequence, tail, &mut log)?,
+            ("stackall", args) => self.stack_all(args, &mut log)?,
+            ("select" | "unselect", [from, to]) => {
+                self.select_frames(from, to, command == "select", &mut log)?;
+            }
+            ("merge", names @ [_, _, _, ..]) => {
+                let (output, inputs) = names.split_last().unwrap();
+                let count = crate::conversion::merge(&self.directory, inputs, output, &self.fits_ext)?;
+                log(Message::Log(&format!("Merged {count} images.")));
+            }
+            ("link", [base, args @ ..]) => {
+                let (start, output) = self.conversion_destination(args)?;
+                let count = crate::conversion::link(&self.directory, base, start, &output)?;
+                log(Message::Log(&format!("Conversion succeeded, {count} file(s) created")));
+            }
+            ("convertraw", [base, args @ ..]) => {
+                let (start, output) = self.conversion_destination(args)?;
+                let mut format = crate::conversion::OutputFormat::Regular;
+                let mut debayer = false;
+                for arg in args {
+                    match arg.as_str() {
+                        "-debayer" => debayer = true,
+                        "-fitseq" => format = crate::conversion::OutputFormat::FitSeq,
+                        "-ser" => format = crate::conversion::OutputFormat::Ser,
+                        arg if arg.starts_with("-start=") || arg.starts_with("-out=") => {}
+                        _ => return Err(invalid(format!("unknown convertraw option '{arg}'"))),
+                    }
+                }
+                let count = crate::conversion::convertraw(
+                    &self.directory, base, start, &output, debayer, self.debayer_config(), format,
+                )?;
+                log(Message::Log(&format!("Conversion succeeded, {count} file(s) created")));
+            }
             ("convert", [base, args @ ..]) => {
                 let mut out = self.directory.clone();
                 let mut start = 1;
@@ -1248,8 +1356,8 @@ impl Session {
             }
             ("findstar", []) => {
                 let image = self.image.as_ref().ok_or_else(|| invalid("'findstar'."))?;
-                let stars = crate::stars::detect(image, 0)?;
-                log(Message::Log(&format!("Found {} stars in image", stars.len())));
+                self.stars = crate::stars::detect(image, 0, self.finder_sigma, self.finder_roundness)?;
+                log(Message::Log(&format!("Found {} stars in image", self.stars.len())));
             }
             ("clearstar", []) => {
                 self.stars = Vec::new();
@@ -1258,7 +1366,7 @@ impl Session {
             ("psf", []) => {
                 let image = self.image.as_ref().ok_or_else(|| invalid("'psf'."))?;
                 if self.stars.is_empty() {
-                    self.stars = crate::stars::detect(image, 0)?;
+                    self.stars = crate::stars::detect(image, 0, self.finder_sigma, self.finder_roundness)?;
                 }
                 for star in &self.stars {
                     let roundness = star.fwhm_y / star.fwhm_x;
@@ -1267,15 +1375,6 @@ impl Session {
                         star.x, star.y, star.fwhm_x, star.fwhm_y, roundness
                     )));
                 }
-            }
-            ("save_stars", [path, ..]) => {
-                let mut file = std::fs::File::create(self.directory.join(path))?;
-                use std::io::Write;
-                writeln!(file, "x,y,flux,fwhm_x,fwhm_y")?;
-                for star in &self.stars {
-                    writeln!(file, "{},{},{},{},{}", star.x, star.y, star.flux, star.fwhm_x, star.fwhm_y)?;
-                }
-                log(Message::Log(&format!("Star list exported to {}", path)));
             }
             ("register", [sequencename, tail @ ..]) => self.register(sequencename, tail, &mut log)?,
             ("bg", []) => {
@@ -1312,41 +1411,161 @@ impl Session {
             ("find_hot", [filename, cold, hot, ..]) => {
                 let cold = crate::script::parse_double(cold);
                 let hot = crate::script::parse_double(hot);
-                let list = crate::cosmetic::find_hot(self.directory.join(filename), cold, hot)?;
-                let mut file = std::fs::File::create(self.directory.join(format!("{}.lst", filename)))?;
-                use std::io::Write;
-                for (x, y) in list.pixels {
-                    writeln!(file, "{} {}", x, y)?;
-                }
-                log(Message::Log(&format!("Hot pixels found, saved to {}.lst", filename)));
+                let image = self.image.as_ref().ok_or_else(|| invalid(NOT_FOR_SEQUENCE))?;
+                let list = crate::cosmetic::find_hot(image, cold, hot)?;
+                let target = self.directory.join(format!("{filename}.lst"));
+                crate::output::write_atomic(&target, true, |file| list.write(file))?;
             }
-            ("cosme", [filename, ..]) => {
-                let image = self.image.as_mut().ok_or_else(|| invalid("'cosme'."))?;
-                let content = std::fs::read_to_string(self.directory.join(filename))?;
-                let mut pixels = Vec::new();
-                for line in content.lines() {
-                    let mut parts = line.split_whitespace();
-                    if let (Some(x), Some(y)) = (parts.next(), parts.next()) {
-                        pixels.push((x.parse().unwrap(), y.parse().unwrap()));
+            ("cosme" | "cosme_cfa", [filename, ..]) => {
+                let cfa = command == "cosme_cfa";
+                let content = std::fs::read_to_string(self.cosmetic_list_path(filename))?;
+                let list = crate::cosmetic::parse_list(&content)?;
+                let image = self.image.as_mut().ok_or_else(|| invalid(format!("'{command}'.")))?;
+                if cfa {
+                    crate::cosmetic::repair_cfa(image, &list)?;
+                } else {
+                    crate::cosmetic::repair(image, &list)?;
+                }
+                log(Message::Log("Cosmetic correction applied."));
+            }
+            ("find_cosme" | "find_cosme_cfa", [cold, hot, ..]) => {
+                let cfa = command == "find_cosme_cfa";
+                let cold = crate::script::parse_double(cold);
+                let hot = crate::script::parse_double(hot);
+                let image = self.image.as_mut().ok_or_else(|| invalid(format!("'{command}'.")))?;
+                let count = crate::cosmetic::find_and_repair(image, cold, hot, cfa)?;
+                log(Message::Log(&format!(
+                    "Cosmetic correction applied ({count} pixels repaired)."
+                )));
+            }
+            ("seqcosme" | "seqcosme_cfa", [name, filename, args @ ..]) => {
+                let content = std::fs::read_to_string(self.cosmetic_list_path(filename))?;
+                let list = crate::cosmetic::parse_list(&content)?;
+                let cfa = command == "seqcosme_cfa";
+                self.transform_sequence(name, args, "cosme_", SequenceTransform::Cosmetic, |frame| {
+                    if cfa {
+                        crate::cosmetic::repair_cfa(frame, &list)
+                    } else {
+                        crate::cosmetic::repair(frame, &list)
+                    }
+                }, &mut log)?;
+            }
+            ("seqfind_cosme" | "seqfind_cosme_cfa", [name, cold, hot, args @ ..]) => {
+                let cold = parse_double(cold);
+                let hot = parse_double(hot);
+                let cfa = command == "seqfind_cosme_cfa";
+                self.transform_sequence(name, args, "cc_", SequenceTransform::Cosmetic, |frame| {
+                    crate::cosmetic::find_and_repair(frame, cold, hot, cfa).map(|_| ())
+                }, &mut log)?;
+            }
+            ("setfindstar", [sigma, roundness, ..]) => {
+                let sigma = crate::script::parse_double(sigma);
+                let roundness = crate::script::parse_double(roundness);
+                if !sigma.is_finite() || sigma < 0.05
+                    || !roundness.is_finite() || !(0.0..=0.9).contains(&roundness) {
+                    let message = "Wrong parameter values. Sigma must be >= 0.05 and roundness between 0 and 0.9.";
+                    log(Message::Log(message));
+                    return Err(invalid(message));
+                }
+                self.finder_sigma = sigma;
+                self.finder_roundness = roundness;
+            }
+            ("rotate", [angle, ..]) => {
+                let angle = crate::script::parse_double(angle);
+                let image = self.image.as_mut().ok_or_else(|| invalid("'rotate'."))?;
+                crate::filters::geometry::rotate(image, angle)?;
+            }
+            ("resample", [factor, ..]) => {
+                let factor = crate::script::parse_double(factor);
+                let image = self.image.as_mut().ok_or_else(|| invalid("'resample'."))?;
+                crate::filters::geometry::resample(image, factor)?;
+            }
+            ("seqcrop", [sequencename, x, y, w, h, tail @ ..]) => {
+                let mut prefix = "cropped_";
+                for arg in tail {
+                    if let Some(value) = arg.strip_prefix("-prefix=") {
+                        if value.is_empty() {
+                            return Err(invalid(format!("Missing argument to {arg}, aborting.")));
+                        }
+                        prefix = value;
                     }
                 }
-                crate::cosmetic::repair(image, &crate::cosmetic::CosmeticList { pixels })?;
-                log(Message::Log("Cosmetic correction applied."));
+                let x = crate::script::parse_unsigned(x) as u32;
+                let y = crate::script::parse_unsigned(y) as u32;
+                let w = crate::script::parse_unsigned(w) as u32;
+                let h = crate::script::parse_unsigned(h) as u32;
+                let seq_path = input_sequence(self.directory.join(sequencename), &self.fits_ext, &mut log);
+                let sequence = Sequence::open(&seq_path)?;
+                let ext = self.fits_ext.trim_start_matches('.');
+                let dir = seq_path.parent().unwrap_or_else(|| Path::new("."));
+                let mut cropped_count = 0usize;
+                for (idx, frame_meta) in sequence.frames().iter().enumerate() {
+                    if !frame_meta.included() {
+                        continue;
+                    }
+                    let frame_path = sequence.frame_path(&seq_path, idx, ext)?;
+                    let mut frame = FitsImage::open(&frame_path)?;
+                    frame.crop_top_left(x, y, w, h)?;
+                    let stem = sequence.regular_stem(idx)?;
+                    let out_name = format!("{prefix}{stem}.{ext}");
+                    frame.save_processed_image(&dir.join(&out_name), true)?;
+                    cropped_count += 1;
+                }
+                log(Message::Log(&format!(
+                    "Cropped {} frame(s) of sequence {} at {},{} size {}x{}",
+                    cropped_count, sequencename, x, y, w, h
+                )));
             }
             ("clahe", [limit, size, ..]) => {
                 let limit = crate::script::parse_double(limit);
                 let size = crate::script::parse_unsigned(size) as usize;
-                let image = self.image.as_mut().ok_or_else(|| invalid("'clahe'."))?;
-                crate::filters::clahe::clahe(image, limit, size)?;
-                log(Message::Log(&format!("CLAHE applied with limit {} and tile size {}", limit, size)));
+                let image = self.image.as_mut().ok_or_else(|| invalid(NOT_FOR_SEQUENCE))
+                    .map_err(|error| logged(error, &mut log))?;
+                crate::filters::clahe::clahe(image, limit, size)
+                    .map_err(|error| logged(error, &mut log))?;
             }
             ("rl", [sigma, boost, iterations, ..]) => {
                 let sigma = crate::script::parse_double(sigma);
                 let boost = crate::script::parse_double(boost);
                 let iterations = crate::script::parse_unsigned(iterations) as usize;
-                let image = self.image.as_mut().ok_or_else(|| invalid("'rl'."))?;
-                crate::filters::rl::rl(image, sigma, boost, iterations)?;
-                log(Message::Log(&format!("RL applied with sigma={}, boost={}, iterations={}", sigma, boost, iterations)));
+                let image = self.image.as_mut().ok_or_else(|| invalid(NOT_FOR_SEQUENCE))
+                    .map_err(|error| logged(error, &mut log))?;
+                crate::filters::rl::rl(image, sigma, boost, iterations)
+                    .map_err(|error| logged(error, &mut log))?;
+            }
+            ("rgradient", [xc, yc, dr, angle, ..]) => {
+                let image = self.image.as_mut().ok_or_else(|| invalid(NOT_FOR_SEQUENCE))
+                    .map_err(|error| logged(error, &mut log))?;
+                let applied = crate::filters::rgradient::rgradient(
+                    image, parse_double(xc), parse_double(yc), parse_double(dr), parse_double(angle),
+                ).map_err(|error| logged(error, &mut log))?;
+                if !applied {
+                    log(Message::Log("The coordinates cannot be greater than the size of the image. Please change their values and retry."));
+                } else {
+                    log(Message::Log("Rotational gradient: processing..."));
+                }
+            }
+            ("fftd", [modulus, phase, ..]) => {
+                let image = self.image.as_ref().ok_or_else(|| invalid(NOT_FOR_SEQUENCE))
+                    .map_err(|error| logged(error, &mut log))?;
+                log(Message::Log("Fourier Transform: processing..."));
+                let (amplitude, angles) = crate::filters::fft::forward(image)
+                    .map_err(|error| logged(error, &mut log))?;
+                for (name, spectrum) in [(modulus, &amplitude), (phase, &angles)] {
+                    let path = output_fits_with_ext(self.directory.join(name), &self.fits_ext)?;
+                    Self::save_fits(spectrum, name, &path, &mut log)?;
+                }
+                self.image = Some(amplitude);
+            }
+            ("ffti", [modulus, phase, ..]) => {
+                let image = self.image.as_ref().ok_or_else(|| invalid(NOT_FOR_SEQUENCE))
+                    .map_err(|error| logged(error, &mut log))?;
+                log(Message::Log("Fourier Transform: processing..."));
+                let amplitude = FitsImage::open(input_fits(self.directory.join(modulus)))?;
+                let angles = FitsImage::open(input_fits(self.directory.join(phase)))?;
+                let result = crate::filters::fft::inverse_for(image, &amplitude, &angles)
+                    .map_err(|error| logged(error, &mut log))?;
+                self.image = Some(result);
             }
             ("bgnoise", []) => {
                 let image = self
@@ -1530,7 +1749,7 @@ impl Session {
             (
                 "cd" | "load" | "save" | "close" | "requires" | "stack" | "preprocess" | "register"
                 | "exit" | "set16bits" | "set32bits" | "convert" | "rmgreen" | "fmedian"
-                | "fixbanding" | "neg" | "log" | "asinh" | "mtf" | "threshlo" | "threshhi"
+                | "fixbanding" | "neg" | "log" | "asinh" | "mtf" | "seqmtf" | "ddp" | "linear_match" | "threshlo" | "threshhi"
                 | "thresh" | "fmul" | "fdiv" | "iadd" | "isub" | "imul" | "idiv" | "addmax"
                 | "fill2" | "split" | "new" | "setext" | "setcpu" | "setmem" | "setref" | "stat"
                 | "bg" | "bgnoise" | "entropy" | "histo" | "cdg" | "visu" | "help"
@@ -1790,6 +2009,8 @@ impl Session {
             layer: layer.unwrap_or(if sequence.layers() == Some(3) { 1 } else { 0 }),
             included_only: false,
             minimum_pairs,
+            sigma: self.finder_sigma,
+            roundness: self.finder_roundness,
         };
         if shift_only {
             let mut result =
@@ -2254,6 +2475,16 @@ fn tokenize(line: &str) -> io::Result<Vec<String>> {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+/// C `printf("%e", x)` formatting for linear fit coefficients.
+fn fmt_e6(x: f64) -> String {
+    if !x.is_finite() {
+        return fmt_e3(x);
+    }
+    let raw = format!("{x:.6e}");
+    let (mantissa, exponent) = raw.split_once('e').unwrap();
+    format!("{mantissa}e{:+03}", exponent.parse::<i32>().unwrap())
 }
 
 /// C `printf("%.3e", x)` formatting.

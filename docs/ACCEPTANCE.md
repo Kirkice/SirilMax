@@ -19,7 +19,7 @@ python tools/parity_checklist.py $ReferenceSource --report target/parity-workflo
 
 - 原版入口来自 `tools/parity_inventory.py`：去重后的 72 个动作、421 个具名控件信号绑定、32 个快捷键、118 个命令、6 个 CLI 选项、5 份安装的英语脚本（其中一份来自 `3rdparty/scripts/en`）。
 - [acceptance.json](acceptance.json) 记录部分实现及待扩展范围，例如动态 GUI、文件格式、WCS 和脚本端到端。静态入口可能指向同一行为，也不代表穷尽所有行为，不能据此计算复刻百分比。
-- `compare/...` 条目附原版实测证据。当前 **239 项对照通过、3 项批准差异、无未通过用例**（安装相机编解码 DLL，提供三个相机夹具）。PGM／PPM 的 8 位夹具按用户批准的例外验收：原版二进制哈希须匹配 [acceptance.json](acceptance.json)，独立解码源图后须与候选 FITS 零差异，并核对布局和 `ROWORDER`。原始不一致与重复性结果均保留。5 个 OSC 最终产物已在合成夹具上逐像素一致；实拍 M20 三帧默认 OSC 脚本已对齐，其余实拍脚本待复验。父级入口不因样例通过而自动整体验收。
+- `compare/...` 条目附原版实测证据。历史较小范围对照为 **239 项通过、3 项批准差异、无未通过用例**（安装相机编解码 DLL，提供三个相机夹具），不是当前全量结果；最新专项结果见下文及 [DONE.md](DONE.md)。PGM／PPM 的 8 位夹具按用户批准的例外验收：原版二进制哈希须匹配 [acceptance.json](acceptance.json)，独立解码源图后须与候选 FITS 零差异，并核对布局和 `ROWORDER`。原始不一致与重复性结果均保留。父级入口不因样例通过而自动整体验收。
 - 用 `--group`（可重复）仅复跑所选套件中的指定组；例如 `--suite formats --group format-pgm --group format-ppm` 会同时记录 PNM 原版本身的重复性。`--suite formats` 单独跑所有格式；`--suite shipped --upstream $ReferenceSource` 从固定 Git 提交原样读取脚本。报告对每个产物分别记录 `fits` 和 `runtime`；两者均通过才验收该产物。Ha/OIII 须写出两个匹配的 FITS，并以退出码 1 在第 79 行报告 `OIII_result` 不存在；提前失败或跳过像素比较都不算通过。`shipped_stages` 另列 OSC 中间 FITS 的诊断对照，不计入最终产物通过数。完整对照见 [复刻进度](PARITY.md)。
 
 ### 单张图降噪（CLI 与桌面，部分实现）
@@ -37,6 +37,24 @@ PSF 修复与条带方向校验接入后重新运行全量 CLI 及发布清单�
 条带方向的独立复验：同一固定版二进制、同一 16 位 RGB 输入和参数，在 `fmedian` 之后运行 `fixbanding 0.65 1.5` 与显式水平的参考输出逐样本一致；在原降噪套件的脚本中运行它则与显式垂直逐样本一致。横纵之间有 1,442 个样本不同，最大差 16,723。原版命令未初始化 `applyRotation`，不是滤镜在已指定方向下计算错误。Rust 不模拟未初始化内存；按用户批准以双重精确像素校验（`fixbanding-uninitialized-rotation`）登记为批准差异。
 
 两种布局新增 GPUI 点击回归：在渲染后的控件中心点击开图、Denoise、Median、Apply、另存、Undo、再次另存。对话框由测试平台响应，保存的 FITS 在磁盘上逐通道与原版 `fmedian 3 1` 的输出、撤销前的输入分别比对；输入文件未被改写。两项均通过。这不是原生 Windows 双程序对照，也不涵盖 SCNR、条带或多步撤销。
+
+### 高级滤镜与频域（CLI，部分验收）
+
+```powershell
+python tools/parity_stack.py --suite advanced --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-advanced.json
+python tools/parity_checklist.py $ReferenceSource --report target/parity-advanced.json --candidate $Candidate > target/parity-advanced-checklist.json
+```
+
+也可单独运行 `--suite rl`、`clahe`、`rgradient` 或 `fft`；这些夹具全部包含在 `--suite all`，不会因失败而跳过。整数像素仍要求精确相等，浮点像素仍使用绝对容差 `1e-7`；FFT 另核对 `DFTTYPE`、`DFTORD` 与逐通道 `DFTNORM`。
+
+最近一次高级滤镜专项为 **493/493 通过**（通用复合 FFT 补齐前）：RL 48/48、CLAHE 28/28、旋转梯度 20/20、FFT 384/384、错误路径 13/13，报告：`target/parity-advanced.json`。当前只复跑 FFT 及其脚本调用者，不以该历史报告代替高级滤镜或全量复验。FFT 专项 **727/727 通过**（724 份产物及 3 项错误路径），报告：`target/parity-fft-closure.json`。181 组 FFT 夹具包含 16 位及 32f 单色/RGB，覆盖基础、复合、大素数、通用双素因子、缓冲、奇数/奇次幂、零图/常量图、1×1 和双向单轴，以及 191 点间接转置的单/双块与空/非空尾段和 323×23 规划标志边界。仍逐值核对整数像素、全部频点的浮点像素和 DFT 元数据，不排除低幅值频点、不放宽阈值。
+
+固定基线纯 Rust FFT 已完成规划标志、零阶复制/转置、两类间接变换、单轴归一化和原版算术内核收口，已删除 FFT 的 RustFFT 规划/执行后备。范围为固定 Siril 0.99.11 + FFTW 3.3.8 非 FMA SSE2/AVX、对齐交错复数 `f32`、二维 `FFTW_ESTIMATE=64` 及其派生规划，完整范围、可解性依据与 F1–F7 完成记录见 [DONE.md](DONE.md)。标量内核用独立复数 DFT 逐个验证正逆方向；CLI 不强制原版改选标量，不将 CLI 对照算作所有内核的实测。30 个原版实际执行的复数布局夹具逐位核对输出与原版估计成本，另有外层批次/尾段/复用 DFT 回归；FFT 单元 28/28、FFT/脚本调用者 19/19 通过。内核生成器仍为 `tools/generate_fftw_codelets.py`、`generate_fftw_direct2.py`、`generate_fftw_scalar.py`、`generate_fftw_twiddles.py`、`generate_fftw_scalar_twiddles.py`；运行时不编译或链接 C 库，整数频谱仍按原版 15 位有效数字持久化 `DFTNORM`。当前专项清单为 727 项 `passed`、其他套件 565 项 `not_run`，门禁退出码 0、`release_gate=false`；固定 FFT 范围完成不代替其他平台、GUI 或全项目验收。
+
+```powershell
+python tools/parity_stack.py --suite fft --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-fft-closure.json
+python tools/parity_checklist.py $ReferenceSource --report target/parity-fft-closure.json --candidate $Candidate > target/parity-fft-closure-checklist.json
+```
 
 ### CLI 启动选项
 

@@ -278,12 +278,63 @@ fn seqstat_writes_csv_with_frame_statistics() {
 fn rl_deconvolution_pipeline_smoke_test() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.fit");
-    // Create a 1x1 32-bit float FITS-like structure (4 bytes)
-    // Note: byte_fits expects 2880 + samples, so this is minimal
-    fs::write(&path, byte_fits(&[0, 0, 0, 64])).unwrap(); // 1.0 in float32
+    let mut image = FitsImage::new_float(96, 80, 1).unwrap();
+    for y in 0..80 {
+        for x in 0..96 {
+            let r2 = (x as f64 - 47.0).powi(2) + (y as f64 - 38.0).powi(2);
+            image.samples_mut()[y * 96 + x] = f64::from(
+                (0.1 + 0.5 * (-r2 / 10.0).exp() + ((x * 13 + y * 7) % 11) as f64 * 0.0003) as f32,
+            );
+        }
+    }
+    image.save(&path, false).unwrap();
+    let before = FitsImage::open(&path).unwrap();
+    let mut session = Session::new(dir.path()).unwrap();
+    session.run(&b"load test.fit\nrl 1.0 0.25 3\nsave deconvolved\n"[..], |_| {}).unwrap();
+    let result = FitsImage::open(dir.path().join("deconvolved.fit")).unwrap();
+    assert_eq!((result.width(), result.height(), result.bitpix()), (96, 80, -32));
+    assert!(result.samples().iter().zip(before.samples()).any(|(a, b)| a != b));
+    assert!(result.samples().iter().all(|sample| sample.is_finite()));
+    assert_eq!(FitsImage::open(path).unwrap().samples(), before.samples());
+}
+
+#[test]
+fn cosmetic_correction_pipeline_smoke_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.fit");
+    let mut image = FitsImage::new_float(9, 9, 1).unwrap();
+    image.samples_mut().fill(0.125);
+    image.samples_mut()[40] = 0.875;
+    image.save(&path, false).unwrap();
+    let original = fs::read(&path).unwrap();
 
     let mut session = Session::new(dir.path()).unwrap();
-    session.run(format!("load {}\nrl 2.0 1.0 2\n", path.display()).as_bytes(), |_| {}).unwrap();
-    
-    assert!(session.image().is_some());
+    session.run(
+        &b"load test.fit\nfind_hot defects -1 3\ncosme defects\nsave repaired\n"[..],
+        |_| {},
+    ).unwrap();
+    assert!(fs::read_to_string(dir.path().join("defects.lst")).unwrap().contains("P 4 4 H"));
+    let repaired = FitsImage::open(dir.path().join("repaired.fit")).unwrap();
+    assert_eq!((repaired.width(), repaired.height()), (9, 9));
+    assert_eq!(repaired.samples(), &[0.125; 81]);
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn geometry_rotate_and_resample_smoke_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.fit");
+    fs::write(&path, u16_fits_2x2(&[1000, 2000, 3000, 4000], 100)).unwrap();
+
+    let mut session = Session::new(dir.path()).unwrap();
+    session
+        .run(
+            format!("load {}\nrotate 90.0\nresample 2.0\n", path.display()).as_bytes(),
+            |_| {},
+        )
+        .unwrap();
+
+    let image = session.image().unwrap();
+    assert_eq!((image.width(), image.height()), (4, 4));
+    assert_eq!(image.samples().len(), 16);
 }

@@ -71,6 +71,114 @@
    "check": "histo-byte8-upstream-gsl-abort",
    "reason": "get_histo_size() returns UCHAR_MAX for orig_bitpix == BYTE_IMG, so process_histo() reads a 256-bin GSL histogram up to index 65535 and the pinned CLI aborts with SIGABRT. Accept the documented 65536-line histo output with the undefined tail zero-filled, and no crash, when the 8/16-bit and float histograms are byte-identical.",
    "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match-16-16-rgb/full": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Use independent RGB channel counts instead of fitting native uninitialized tails; verify against separate native mono fits.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match-16-16-rgb/window": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match-16-16-rgb/reference_clip": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match-16-16-rgb/empty": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match-16-16-rgb/reversed": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match-16-16-rgb/degenerate": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32--32-rgb/full": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32--32-rgb/window": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32--32-rgb/reference_clip": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32--32-rgb/empty": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32--32-rgb/reversed": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32--32-rgb/degenerate": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32-16-rgb/full": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32-16-rgb/window": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32-16-rgb/reference_clip": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32-16-rgb/empty": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32-16-rgb/reversed": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/linear-match--32-16-rgb/degenerate": {
+   "approved_by": "user",
+   "check": "linear-match-rgb-uninitialized-count",
+   "reason": "Same approved native RGB cumulative-count defect; require independent native mono evidence.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
   }
  },
  "partly_implemented": [
@@ -107,7 +215,31 @@
   "command/stack",
   "command/unsharp",
   "command/wavelet",
-  "command/wrecons"
+  "command/wrecons",
+  "command/find_hot",
+  "command/cosme",
+  "command/cosme_cfa",
+  "command/find_cosme",
+  "command/find_cosme_cfa",
+  "command/seqcosme",
+  "command/seqcosme_cfa",
+  "command/seqfind_cosme",
+  "command/seqfind_cosme_cfa",
+  "command/convertraw",
+  "command/link",
+  "command/merge",
+  "command/select",
+  "command/unselect",
+  "command/stackall",
+  "command/setfindstar",
+  "command/rl",
+  "command/clahe",
+  "command/rgradient",
+  "command/fftd",
+  "command/ffti",
+  "command/seqmtf",
+  "command/ddp",
+  "command/linear_match"
  ],
  "requirements": [
   {
