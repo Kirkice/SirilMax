@@ -288,6 +288,10 @@ impl<R: Read + Seek> Ser<R> {
             1
         }
     }
+    pub(crate) fn is_cfa(&self) -> bool {
+        matches!(self.color, 8..=11)
+    }
+
 
     /// Returns the original little-endian SER timestamp in .NET ticks.
     pub fn timestamp(&mut self, index: u32) -> io::Result<Option<u64>> {

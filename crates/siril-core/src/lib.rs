@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod output;
+mod background;
 
 pub mod calibration;
 mod camera_codec;

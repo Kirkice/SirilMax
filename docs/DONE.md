@@ -7,7 +7,10 @@
 
 ## 1. 自动化验证（历史全量与专项）
 
-- **FFT 频域专项**（`tools/parity_stack.py --suite fft`）：**727/727 项通过，0 项失败**，含 724 份图像产物和 3 项错误路径；全部纳入 `--suite all`，不放宽容差、不跳过频点。报告：`target/parity-fft-closure.json`。当前专项清单为 727 项 `passed`、其他套件 565 项 `not_run`，门禁退出码 0、`release_gate=false`；这不是全量 CLI 复验。
+- **序列 MTF、DDP 与线性匹配专项**（`tools/parity_stack.py --suite tone`）：**278 项验收，263 项与原版直接一致、15 项用户批准的 RGB 修正、0 项未批准失败**。其中序列 MTF 100 项、DDP 原版 GUI 数值 60 项、线性匹配 114 项、错误/模式边界 4 项；所有直接一致产物均为 0 像素差。报告：`target/parity-tone-final.json`，清单：`target/parity-tone-final-checklist.json`。其他套件 1292 项未运行，`release_gate=false`，不代替全项目复验。
+- **本专项 Rust 回归**：滤镜单元 55/55、数值解析单元 2/2、相关集成回归 82/82 通过；CLI 构建、`cargo check --locked --offline -p siril-max` 和四个对照脚本的语法检查通过。覆盖负号/正号/溢出参数、DDP 原版无操作边界、序列选帧/容器/覆盖输出、参考图转换和拟合失败保持原图。
+
+- **FFT 历史专项**（`tools/parity_stack.py --suite fft`，上述新命令扩展前）：**727/727 项通过，0 项失败**，含 724 份图像产物和 3 项错误路径；全部纳入 `--suite all`，不放宽容差、不跳过频点。报告：`target/parity-fft-closure.json`。生成该报告时专项清单为 727 项 `passed`、其他套件 565 项 `not_run`，门禁退出码 0、`release_gate=false`；不能将此历史指纹报告作为此后二进制的全量复验。
 - **高级滤镜与频域历史专项（通用复合 FFT 补齐前）**：**493/493 项通过，0 项失败**。RL 48/48、CLAHE 28/28、旋转梯度 20/20、FFT 384/384、参数及无图错误 13/13 通过，未登记新批准差异、未放宽容差。报告：`target/parity-advanced.json`；该历史报告不代表当前二进制已重新完成高级滤镜或全量验收。
 - **FFT 定向 Rust 回归**：`cargo test --locked --offline -p siril-core --lib filters::fft::` 共 **28/28 通过**，`cargo test --locked --offline -p siril-core --test fft --test script` 共 **19/19 通过**；CLI 构建、`cargo check --locked --offline -p siril-max` 和对照脚本语法检查通过。含 30 个原版实际执行的复数布局夹具，逐位核对输出与原版估计成本；另以独立复数 DFT 验证外层批次、空/非空尾段及复用计划。
 - **固定原版 CLI 历史全量复验（新增本轮高级滤镜夹具之前，`--suite all --upstream … --camera-fixtures …`）**：**634 项中 623 项通过、11 项经用户批准的差异、0 项失败、0 项 not_run**，当时 `tools/parity_checklist.py` 门禁 `gate_exit=0`、`release_gate=false`（剩余门禁项是尚未实现的命令/参数/GUI 动作，不是当时的对照失败）。
@@ -89,7 +92,8 @@
 
 ### 3.4 几何、像素、拉伸、算术、通道拆分与滤镜
 - [x] `boxselect`：设置或清除当前会话选区，并与 `crop`/`fill`/`fill2` 联动（原版为非脚本交互命令，单元测试覆盖）。
-- [x] `crop`：普通无 WCS FITS 裁切（支持显式坐标或当前选区）。
+- [x] `crop`：单图显式坐标/当前选区裁切，支持固定原版 TAN WCS 的 CRPIX 偏移、中心 RA/Dec 更新及 CD→PC/CDELT 输出；支持非归一化浮点，单图 CLI 保存的显示截断值状态已对齐。扩展 HDU 与 GUI 撤销栈仍见 TODO。
+- [x] `seqcrop sequencename x y width height [-prefix=]`：支持普通 FITS、FITSEQ、SER、稀疏选帧、默认/自定义前缀、覆盖及连续裁切→MTF→叠加；普通 FITS 保留原编号，容器紧凑写入选中帧，保持当前图像与选区。115 组专项中 92 组直接一致、23 组按用户批准安全处理原版越界及未初始化 CD 项；151 份裁切图像/帧均为 0 像素差。122 项定向 Rust 测试、CLI 构建、几何 16 项和 `seqmtf` 102 项原版回归通过。报告：`target/parity-seqcrop-final.json`；当前图像按同端保存前后完整状态核对，通用 `save` 的既有头信息规范化差异保留在 TODO。
 - [x] `mirrorx` / `mirrory` / `rotatePi`：普通无 WCS FITS 水平翻转、垂直翻转、180° 旋转。
 - [x] `offset`：像素整体偏移。
 - [x] `nozero`：零值替换。
@@ -99,6 +103,11 @@
 - [x] `log`：对数拉伸 LUT/浮点路径（原版对照 8/16 位 0 差，32f 最大差 `5.96e-8`）。
 - [x] `asinh`：反双曲正弦拉伸（原版对照 8/16/32f 0 像素差）。
 - [x] `mtf`：中调传输函数拉伸（原版对照 8/16/32f 0 像素差）。
+- [x] `seqmtf`：按原版对已选帧批量应用 MTF，普通 FITS 保留文件编号，FITSEQ/SER 连续写入选中帧；支持默认/自定义前缀及派生序列继续变换和叠加，CLI 保留原当前图像。8/16/32f、单色/RGB、三类容器共 100 项产物对照 0 像素差；空前缀与无选中帧按原版失败。
+- [x] `ddp`：数字显影完整计算链，保留整数先模糊后转浮点、背景级别、非正分母替换、除法截断及最后系数缩放。60 项原版 GUI 对照 0 像素差，包含 8/16/32f、单色/RGB、零/最大级别、零/负系数及原版无操作边界。保持原版脚本禁用规则；数值证据来自原版真实 GUI 命令框与 Rust 生产 `Session` 交互接口，不冒充 CLI DDP 执行，GUI 对话框仍见 TODO。
+- [x] `linear_match`：按参考图阈值选样，逐通道拟合与应用，包含混合位深、浮点参考转换、整数舍入/饱和、空样本/常量目标及尺寸不符保持原图。114 项验收中 99 项与原版直接一致；15 项按用户批准修复原版 RGB 累计计数读取未初始化尾部的问题。修正后的每个通道均与独立原版单色拟合逐值一致，原版首通道也保持一致；不放宽数值阈值、不忽略像素。
+- [x] `subsky degree`：完整实现原版 1–4 阶多项式背景提取，包含亮度采样、MAD 阈值筛选、25×25 边界补零窗口、RGB 各通道中值、GSL 加权 SVD 拟合及减法保均值；生产运行时为纯 Rust。CLI 按原版不加抖动，采样不足时记录错误、保留图像并继续脚本。
+- [x] `seqsubsky sequencename degree [-prefix=]`：支持普通 FITS、FITSEQ、SER、选中帧、默认/自定义前缀、原版实时时钟抖动、失败帧跳过及当前图像保留；正确处理首帧失败后的 FITSEQ 主 HDU，以及全部失败时 FITSEQ/SER 的不同收尾。背景专项 79 组中 75 组直接一致、4 组按用户批准安全拒绝原版异常尺寸；132 份图像/帧对照中整数全部精确，浮点最大绝对差 `1.49e-8`，元数据无差异。86 项定向 Rust 测试、CLI 构建及既有 `seqmtf` 102 项回归通过。报告：`target/parity-background-final.json`；GUI 对话框仍见 TODO。
 - [x] `threshlo` / `threshhi` / `thresh`：下限、上限及上下限阈值裁剪（原版对照 8/16/32f 0 像素差）。
 - [x] `fmul`：标量乘法（含整数转浮点 `INV_UCHAR_MAX_SINGLE`/`INV_USHRT_MAX_SINGLE` 对齐，原版对照 0 像素差）。
 - [x] `iadd` / `isub` / `imul` / `idiv` / `fdiv`：双图算术与带缩放因子除法（含 `set32bits` 浮点路径与 `set16bits` 16 位路径，原版对照 0 像素差）。
@@ -160,6 +169,7 @@ FFTW 3.3.8 的 n1/n2、标量 n1、SIMD T1/T1u/T2/T3/Q1 和标量 T1/T2/Q1 内�
 - [x] `bg`：计算当前图背景。
 - [x] `bgnoise`：背景噪声估计。
 - [x] `stat`：通道统计。
+- [x] `seqstat sequencename output [main]`：按原版导出制表符分隔统计（文件名不自动加扩展名），支持 BASIC/MAIN、各通道、已选帧、整数归一化与统计缓存回写；普通 FITS、FITSEQ、SER 及 Bayer CFA、旧版序列升级均已对照。保留原版缓存命中/失效、浮点 `-nan`、空选帧与统计失败的空报告行为；当前图像不变，选区按原版清空。28 组专项共 140 项直接一致、3 项用户批准的稀疏选帧修正：修复原版越界索引，保留原帧序号，并逐项与原版全选结果投影核对。报告：`target/parity-seqstat-final.json`；未代替全项目验收。
 - [x] `entropy`：图像熵计算。
 - [x] `cdg`：当前图或选区质心。
 - [x] `setfindstar sigma roundness`：参数持久化到会话并作用于检测及配准；边界 `sigma >= 0.05`、`0 <= roundness <= 0.9` 有测试。整套星点检测仍未宣称 1:1。

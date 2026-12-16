@@ -110,7 +110,7 @@ fn sequence_cosme_reads_and_writes_both_container_types() {
     ser.write_frame(&ser_image).unwrap();
     ser.finish().unwrap();
     let mut session = Session::new(dir.path()).unwrap();
-    session.run(&b"seqcosme cube defects\nseqcosme video.ser defects\n"[..], |_| {}).unwrap();
+    session.run(&b"seqcosme cube defects\nseqcosme video defects\n"[..], |_| {}).unwrap();
     let mut fits = FitSeq::open(dir.path().join("cosme_cube.fit")).unwrap();
     assert_eq!(fits.frame_count(), 2);
     assert_eq!(fits.read_frame(1).unwrap().samples(), &[0.125; 81]);

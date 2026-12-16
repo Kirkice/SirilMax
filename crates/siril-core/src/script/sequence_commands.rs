@@ -10,6 +10,8 @@ use std::{fs, io::{self, BufReader}};
 pub(super) enum SequenceTransform {
     Cosmetic,
     Mtf,
+    Background(i32),
+    Crop([u64; 4]),
 }
 
 struct SequenceInput<'a> {
@@ -47,6 +49,115 @@ impl<'a> SequenceInput<'a> {
 }
 
 impl Session {
+    pub(super) fn export_sequence_statistics(
+        &mut self,
+        name: &str,
+        output: &str,
+        main: bool,
+        log: &mut impl FnMut(Message),
+    ) -> io::Result<()> {
+        use crate::stats::{StatisticsMode, sequence_statistics};
+        use std::io::Write;
+
+        let path = input_sequence(self.directory.join(name), &self.fits_ext, log);
+        let mut sequence = Sequence::open(&path)?;
+        // Native process_seq_stat copies its zeroed selection onto com.selection.
+        self.selection = None;
+        let mode = if main { StatisticsMode::Main } else { StatisticsMode::Basic };
+        let mut input = SequenceInput::open(&path, &sequence)?;
+        let cfa = input.ser.as_ref().is_some_and(Ser::is_cfa);
+        let mut invalidated = Vec::new();
+        let mut rows = Vec::new();
+        let mut channels = None;
+        let mut failure = None;
+        if !sequence.frames().iter().any(|frame| frame.included()) {
+            log(Message::Log("No image selected for processing, aborting"));
+            failure = Some(invalid("No image selected for processing, aborting"));
+        } else {
+            'frames: for (index, record) in sequence.frames().iter().enumerate() {
+                if !record.included() {
+                    continue;
+                }
+                let image = match input.frame(index) {
+                    Ok(image) => image,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                };
+                channels.get_or_insert(image.channels());
+                for layer in 0..image.channels() {
+                    let cached = sequence.cached_statistics(cfa, index, layer, image.bitpix() < 0);
+                    if cached.is_some_and(|stat| !stat.complete_for_mode(mode)) {
+                        invalidated.push((index, layer));
+                    }
+                    match sequence_statistics(&image, layer, mode, cached) {
+                        Ok(stat) => rows.push((index, layer, stat)),
+                        Err(error) => {
+                            log(Message::Log("Error: statistics computation failed."));
+                            failure = Some(error);
+                            break 'frames;
+                        }
+                    }
+                }
+            }
+        }
+        drop(input);
+        if let Some(channels) = channels {
+            sequence.set_statistics_layers(channels)?;
+        }
+        log(Message::Log(if failure.is_some() {
+            "Sequence processing failed."
+        } else {
+            "Sequence processing succeeded."
+        }));
+
+        let target = self.directory.join(output);
+        // Like the native finalize hook, create the report even after a failed
+        // frame or empty selection. Completed rows remain useful and deterministic.
+        crate::output::write_atomic(&target, true, |writer| {
+            if main {
+                writeln!(writer, "image\tchan\tmean\tmedian\tsigma\tmin\tmax\tnoise\tavgDev\tmad\tsqrtbwmv")?;
+            } else {
+                writeln!(writer, "image\tchan\tmean\tmedian\tsigma\tmin\tmax\tnoise")?;
+            }
+            for &(index, layer, stat) in &rows {
+                let norm = if stat.float_image { 1.0 } else { 65535.0 };
+                write!(writer, "{}\t{layer}", index + 1)?;
+                for value in [stat.mean, stat.median, stat.sigma, stat.min, stat.max, stat.bgnoise] {
+                    write!(writer, "\t{}", super::fmt_e6(value / norm))?;
+                }
+                if main {
+                    for value in [stat.avg_dev, stat.mad, stat.sqrt_bwmv] {
+                        write!(writer, "\t{}", super::fmt_e6(value / norm))?;
+                    }
+                }
+                writeln!(writer)?;
+            }
+            Ok(())
+        }).map_err(|error| {
+            log(Message::Log("Finalizing sequence processing failed."));
+            error
+        })?;
+        log(Message::Log(&format!("Statistic file {} was successfully created.", target.display())));
+        for (index, layer) in invalidated {
+            sequence.invalidate_statistics(cfa, index, layer);
+        }
+        for (index, layer, stat) in rows {
+            sequence.update_statistics(cfa, index, layer, &stat);
+        }
+        if let Err(error) = sequence.save_statistics(&path, true, cfa) {
+            // Native finalize deliberately ignores writeseqfile's return value.
+            log(Message::Raw(&format!("Writing sequence file: cannot open {} for writing: {error}", path.display())));
+        } else {
+            log(Message::Raw(&format!("Writing sequence file {}", path.display())));
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn load_active_sequence(&mut self, path: PathBuf, log: &mut impl FnMut(Message)) -> io::Result<()> {
         let sequence = Sequence::open(&path)?;
         // Validate the backing data before replacing the current session state.
@@ -114,31 +225,77 @@ impl Session {
         apply: impl Fn(&mut FitsImage) -> io::Result<()>,
         log: &mut impl FnMut(Message),
     ) -> io::Result<()> {
-        let mtf = operation == SequenceTransform::Mtf;
+        let background = matches!(operation, SequenceTransform::Background(_));
+        let native_worker = matches!(operation, SequenceTransform::Background(_) | SequenceTransform::Crop(_));
+        let mut crop_first = None;
+        let native = operation != SequenceTransform::Cosmetic;
+        let preloaded = match operation {
+            SequenceTransform::Background(degree) => {
+                let path = input_sequence(self.directory.join(name), &self.fits_ext, log);
+                let sequence = Sequence::open(&path)?;
+                if !(1..=4).contains(&degree) {
+                    return Err(invalid("Polynomial degree order must be within the [1, 4] range."));
+                }
+                Some((path, sequence))
+            }
+            SequenceTransform::Crop([raw_x, raw_y, w, h]) => {
+                let path = input_sequence(self.directory.join(name), &self.fits_ext, log);
+                let sequence = Sequence::open(&path)?;
+                let first = SequenceInput::open(&path, &sequence)?.frame(0)?;
+                if w == 0 || h == 0 {
+                    return Err(invalid("Crop: width and height must be greater than 0."));
+                }
+                if w > u64::from(first.width()) || h > u64::from(first.height()) {
+                    return Err(invalid(format!(
+                        "Crop: width and height, respectively, must be less than {} and {}.",
+                        first.width(), first.height(),
+                    )));
+                }
+                // Native narrows x/y to signed int before addressing pixels.
+                // Preserve safe wrapping inputs, but never reproduce its OOB read.
+                let (x, y) = (raw_x as i32, raw_y as i32);
+                if x < 0 || y < 0 || x as u64 + w > u64::from(first.width())
+                    || y as u64 + h > u64::from(first.height())
+                {
+                    return Err(invalid("Crop: selection is outside the image bounds"));
+                }
+                if sequence.frames()[0].included() {
+                    crop_first = Some(first);
+                }
+                Some((path, sequence))
+            }
+            _ => None,
+        };
         let mut prefix = default_prefix;
         for arg in args {
             if let Some(value) = arg.strip_prefix("-prefix=") {
                 if value.is_empty() {
-                    return Err(invalid(if mtf {
+                    return Err(invalid(if native {
                         format!("Missing argument to {arg}, aborting.")
                     } else {
                         "invalid cosmetic output prefix".into()
                     }));
                 }
-                if !mtf && (value.contains(['/', '\\', '\'', '\r', '\n', ':']) || value == "." || value == "..") {
+                if !native && (value.contains(['/', '\\', '\'', '\r', '\n', ':']) || value == "." || value == "..") {
                     return Err(invalid("invalid cosmetic output prefix"));
                 }
                 prefix = value;
-            } else if !mtf {
+            } else if !native {
                 return Err(invalid(format!("unknown cosmetic option '{arg}'")));
             }
         }
-        let path = input_sequence(self.directory.join(name), &self.fits_ext, log);
-        let sequence = Sequence::open(&path)?;
+        let (path, sequence) = match preloaded {
+            Some(input) => input,
+            None => {
+                let path = input_sequence(self.directory.join(name), &self.fits_ext, log);
+                let sequence = Sequence::open(&path)?;
+                (path, sequence)
+            }
+        };
         let selected: Vec<_> = sequence.frames().iter().enumerate()
             .filter_map(|(i, frame)| frame.included().then_some(i)).collect();
         if selected.is_empty() {
-            return Err(invalid(if mtf {
+            return Err(invalid(if native {
                 "No image selected for processing, aborting"
             } else {
                 "No images selected for cosmetic correction"
@@ -154,13 +311,17 @@ impl Session {
             .ok_or_else(|| invalid("invalid output sequence name"))?;
         let prefix = name.strip_suffix(sequence_name).unwrap();
         let descriptor = directory.join(format!("{name}.seq"));
-        if !mtf && descriptor.exists() {
+        if !native && descriptor.exists() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "output sequence already exists"));
         }
         let ext = self.fits_ext.trim_start_matches('.');
         let mut written = Vec::new();
+        let mut failed = 0;
         let result = (|| {
-            let first = input.frame(selected[0])?;
+            let first = match crop_first.take() {
+                Some(image) => image,
+                None => input.frame(selected[0])?,
+            };
             let shape = (first.width(), first.height(), first.channels(), first.bitpix());
             let mut temporary = match sequence.kind() {
                 Kind::FitsSequence | Kind::Ser => Some(tempfile::NamedTempFile::new_in(directory)?),
@@ -181,52 +342,73 @@ impl Session {
                 if (image.width(), image.height(), image.channels(), image.bitpix()) != shape {
                     return Err(invalid("sequence frames must have equal dimensions, channels and bit depth"));
                 }
-                apply(&mut image)?;
+                if let Err(error) = apply(&mut image) {
+                    if !native_worker || matches!(error.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) {
+                        return Err(error);
+                    }
+                    if !background || error.kind() != io::ErrorKind::NotFound {
+                        log(Message::Log(error.to_string().trim_end()));
+                    }
+                    failed += 1;
+                    continue;
+                }
                 if let Some(writer) = &mut fits_writer {
                     writer.write_frame(&image)?;
                 } else if let Some(writer) = &mut ser_writer {
                     writer.write_frame(&image)?;
                 } else {
                     let target = directory.join(format!("{prefix}{}.{ext}", sequence.regular_stem(index)?));
-                    image.save_processed_image(&target, mtf)?;
-                    if !mtf { written.push(target); }
+                    if matches!(operation, SequenceTransform::Crop(_)) {
+                        image.save(&target, true)?;
+                    } else {
+                        image.save_processed_image(&target, native)?;
+                    }
+                    if !native { written.push(target); }
                 }
             }
-            let derived = if let Some(writer) = fits_writer {
+            let mut derived = if let Some(writer) = fits_writer {
                 writer.finish()?;
                 let target = directory.join(format!("{name}.{ext}"));
-                if mtf {
+                if native {
                     temporary.take().unwrap().persist(&target).map_err(|e| e.error)?;
                 } else {
                     temporary.take().unwrap().persist_noclobber(&target).map_err(|e| e.error)?;
                 }
-                if !mtf { written.push(target); }
+                if !native { written.push(target); }
+                if native_worker { return Ok(()); }
                 Sequence::for_fitseq(&name, selected.len(), shape.2)?
             } else if let Some(writer) = ser_writer {
                 writer.finish()?;
                 let target = directory.join(format!("{name}.ser"));
-                if mtf {
+                if native {
                     temporary.take().unwrap().persist(&target).map_err(|e| e.error)?;
                 } else {
                     temporary.take().unwrap().persist_noclobber(&target).map_err(|e| e.error)?;
                 }
-                if !mtf { written.push(target); }
+                if !native { written.push(target); }
+                if native_worker { return Ok(()); }
                 Sequence::for_ser(&name, selected.len() as u32, shape.2)?
             } else {
+                if native_worker { return Ok(()); }
                 let mut derived = sequence.regular_with_prefix(prefix, shape.2)?;
                 derived.retain_registered(&selected);
                 derived
             };
-            derived.save(&descriptor, mtf)?;
+            if native {
+                derived.defer_layer_detection();
+            }
+            derived.save(&descriptor, native)?;
             Ok(())
         })();
-        if result.is_err() && !mtf {
+        if result.is_err() && !native {
             for target in written {
                 let _ = fs::remove_file(target);
             }
         }
         result?;
-        if mtf {
+        if native_worker && failed > 0 {
+            log(Message::Log(&format!("Sequence processing partially succeeded, with {failed} images that failed and that were temporarily excluded from the sequence.")));
+        } else if native {
             log(Message::Log("Sequence processing succeeded."));
         } else {
             log(Message::Log(&format!("Cosmetic correction applied to {} frame(s).", selected.len())));

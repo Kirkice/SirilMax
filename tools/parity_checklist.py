@@ -150,6 +150,37 @@ def case_row(group, name, fixture):
                 'behavior': 'Selected-frame MTF, derived sequence chaining and stacking: ' + name,
                 'criterion': 'Match all selected-frame pixels, preserved current image, metadata and downstream stacks for regular/FITSEQ/SER inputs.',
                 'status': 'not_run'}
+    elif fixture is stack.extra.seqcrop_fixture:
+        links += ['command/seqcrop']
+        if '-bounds-' not in group and '-error-' not in group:
+            links += ['command/crop', 'command/load', 'command/save']
+        if group.endswith('-chain'):
+            links += ['command/seqmtf', 'command/stack']
+        if name == 'sparse-cd':
+            return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                    'source': 'src/io/image_format_fits.c:402-419; src/algos/geometry.c:385-472',
+                    'fixture': group, 'behavior': 'Approved zero default for absent CD off-diagonal terms',
+                    'criterion': 'Never execute native sparse-CD import. Require every selected crop frame, all WCS/observing/cutoff cards and producer identities to match a real native explicit-zero CD shadow; require matching input pixels and otherwise identical source headers, preserved current image and unchanged inputs.',
+                    'status': 'not_run'}
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/core/command.c:1320-1384; src/algos/geometry.c:385-472; src/algos/astrometry_solver.c; src/io/image_format_fits.c',
+                'fixture': group, 'behavior': 'Selected-frame top-left sequence cropping, metadata and native container output: ' + group,
+                'criterion': 'All cropped/caller planes: integer exact, float absolute tolerance 1e-7; all celestial and observing cards (numeric absolute tolerance 1e-10, TFLOAT MIPS-FLO/FHI 1e-7); assert cropped/caller PROGRAM identities separately (native Siril v0.99.11, candidate Siril Max). Match selected frames, filenames, native descriptor discovery, unchanged inputs, overwrite, downstream crops/MTF/stack and failure status. Current image must preserve exact pixels and every same-side serialized metadata card against a pre-crop SAVE baseline (only regenerated DATE is recorded as serialization clock); retain all pre-existing cross-writer metadata differences without attributing them to seqcrop. Out-of-bounds normalized coordinates are candidate-only approved safe-error evidence; native undefined memory access is never executed.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.background_fixture:
+        links += ['command/subsky' if '-single-' in group else 'command/seqsubsky']
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/algos/background_extraction.c; GSL 2.6 multifit/multiwlinear.c',
+                'fixture': group, 'behavior': 'Automatic background sampling, polynomial subtraction and native sequence outputs',
+                'criterion': 'Integer samples exact, float absolute tolerance 1e-7; every frame, layout, metadata, input preservation and error status. Timed sequence dither must have identical closed epoch brackets. Unsafe native dimensions require explicit approved safe-error evidence.',
+                'status': 'not_run'}
+    elif fixture is stack.extra.seqstat_fixture:
+        links += ['command/seqstat']
+        return {'id': f'compare/{group}/{name}', 'kind': 'comparison', 'links': links,
+                'source': 'src/algos/statistics.c; src/algos/statistics_float.c; src/io/seqfile.c',
+                'fixture': group, 'behavior': 'BASIC/MAIN TSV, selected frames, channels and persistent statistics cache: ' + name,
+                'criterion': 'Exact native report/cache bytes and exit status. Approved sparse correction requires exact projection of independently computed dense native rows; native out-of-bounds sparse path is not executed.',
+                'status': 'not_run'}
     elif fixture is stack.extra.advanced_filter_fixture:
         family = group.split("-")[0]
         links += ["command/load", "command/save", "command/" + family]
@@ -391,6 +422,79 @@ def accepted_deviation(approval, reference, evidence):
                 and (check.get('reference_first_channel') or {}).get('pass') is True
                 and len(shadows) == 3
                 and all(shadow.get('pass') is True for shadow in shadows))
+    if approval['check'] == 'seqstat-sparse-index-oob':
+        check = evidence.get('seqstat_sparse_check') or {}
+        return (evidence.get('reference_exit_code') == 0
+                and evidence.get('candidate_exit_code') == 0
+                and check.get('pass') is True
+                and check.get('artifacts') == {name: True for name in stack.extra.SEQSTAT_PRODUCTS}
+                and check.get('native_sparse_executed') is False
+                and check.get('reference_execution') == 'dense-independent-frame-projection'
+                and check.get('selected_indices') == [0, 2]
+                and check.get('image_numbers') == [1, 3]
+                and check.get('source_defect') == 'statistics.c:682,703')
+    if approval['check'] == 'background-small-dimensions':
+        check = evidence.get('background_dimensions_check') or {}
+        return (check.get('candidate_exit_code') == 1
+                and check.get('native_unsafe_executed') is False
+                and check.get('source_defect') == 'background_extraction.c:432-440'
+                and check.get('diagnostic') is True
+                and check.get('inputs_unchanged') is True
+                and check.get('outputs') == []
+                and check.get('dimensions') in ([16, 80], [96, 8]))
+    if approval['check'] == 'seqcrop-out-of-bounds':
+        check = evidence.get('seqcrop_bounds_check') or {}
+        arguments = check.get('arguments')
+        if arguments not in [list(tokens) for tokens in stack.extra.SEQCROP_BOUNDS.values()]:
+            return False
+        raw = [int(token) % 2**64 if int(token) < 0 else min(int(token), 2**64 - 1)
+               for token in arguments]
+        normalized = [((value + 2**31) % 2**32) - 2**31 for value in raw[:2]] + raw[2:]
+        x, y, width, height = normalized
+        return (check.get('candidate_exit_code') == 1
+                and check.get('unsafe_native_executed') is False
+                and check.get('source_defect') == 'command.c:1334-1356; geometry.c:395-407'
+                and check.get('diagnostic') is True
+                and check.get('inputs_unchanged') is True
+                and check.get('outputs') == []
+                and check.get('dimensions') == [17, 19]
+                and check.get('raw_u64') == raw
+                and check.get('normalized_region') == normalized
+                and check.get('normalized_out_of_bounds') is True
+                and 0 < width <= 17 and 0 < height <= 19
+                and (x < 0 or y < 0 or x + width > 17 or y + height > 19))
+    if approval['check'] == 'seqcrop-sparse-cd-uninitialized':
+        check = evidence.get('seqcrop_sparse_cd_check') or {}
+        comparison = evidence.get('comparison') or {}
+        raw_headers = check.get('candidate_source_headers') or []
+        shadow_headers = check.get('reference_shadow_headers') or []
+        missing = ['CD1_2', 'CD2_1']
+        return (check.get('pass') is True and comparison.get('pass') is True
+                and check.get('candidate_exit_code') == check.get('reference_exit_code') == 0
+                and comparison.get('candidate_exit_code') == comparison.get('reference_exit_code') == 0
+                and check.get('native_sparse_executed') is False
+                and check.get('reference_explicit_zeros') is True
+                and check.get('source_defect') == 'image_format_fits.c:402-419'
+                and check.get('container') in ('regular', 'fitseq')
+                and check.get('missing_cd_terms') == missing
+                and check.get('candidate_sparse_inputs') is True
+                and check.get('input_pixels_match') is True
+                and check.get('input_headers_match_except_explicit_zeros') is True
+                and check.get('all_frames_match') is True
+                and check.get('cropped_frame_count') == 2
+                and check.get('current_image_pixels_preserved') is True
+                and check.get('current_image_metadata_preserved') is True
+                and check.get('inputs_unchanged') is True
+                and comparison.get('inputs_unchanged') is True
+                and comparison.get('current_image_pixels_preserved') is True
+                and comparison.get('current_image_metadata_preserved') is True
+                and (comparison.get('current_image_preservation') or {}).get('pass') is True
+                and len(raw_headers) == len(shadow_headers) == 3
+                and all(all(key not in raw and key in shadow and float(shadow[key]) == 0
+                            for key in missing)
+                        and all(key in raw for key in ('CD1_1', 'CD2_2'))
+                        and {key: value for key, value in shadow.items() if key not in missing} == raw
+                        for raw, shadow in zip(raw_headers, shadow_headers)))
     if approval['check'] == 'xtrans-uninitialized-homo-fringe':
         fringe = evidence.get('differences_by_border_distance') or {}
         different = evidence.get('different_pixels')

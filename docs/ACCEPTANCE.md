@@ -47,14 +47,72 @@ python tools/parity_checklist.py $ReferenceSource --report target/parity-advance
 
 也可单独运行 `--suite rl`、`clahe`、`rgradient` 或 `fft`；这些夹具全部包含在 `--suite all`，不会因失败而跳过。整数像素仍要求精确相等，浮点像素仍使用绝对容差 `1e-7`；FFT 另核对 `DFTTYPE`、`DFTORD` 与逐通道 `DFTNORM`。
 
-最近一次高级滤镜专项为 **493/493 通过**（通用复合 FFT 补齐前）：RL 48/48、CLAHE 28/28、旋转梯度 20/20、FFT 384/384、错误路径 13/13，报告：`target/parity-advanced.json`。当前只复跑 FFT 及其脚本调用者，不以该历史报告代替高级滤镜或全量复验。FFT 专项 **727/727 通过**（724 份产物及 3 项错误路径），报告：`target/parity-fft-closure.json`。181 组 FFT 夹具包含 16 位及 32f 单色/RGB，覆盖基础、复合、大素数、通用双素因子、缓冲、奇数/奇次幂、零图/常量图、1×1 和双向单轴，以及 191 点间接转置的单/双块与空/非空尾段和 323×23 规划标志边界。仍逐值核对整数像素、全部频点的浮点像素和 DFT 元数据，不排除低幅值频点、不放宽阈值。
+高级滤镜历史专项为 **493/493 通过**（通用复合 FFT 补齐前）：RL 48/48、CLAHE 28/28、旋转梯度 20/20、FFT 384/384、错误路径 13/13，报告：`target/parity-advanced.json`。FFT 数值与规划历史专项为 **727/727 通过**（724 份产物及 3 项错误路径），报告：`target/parity-fft-closure.json`。181 组夹具覆盖复合/素数、缓冲、单轴和间接转置等路径，详情见 [DONE.md](DONE.md)。这些历史记录不代替下述新命令扩展后的当前二进制全量复验。
 
-固定基线纯 Rust FFT 已完成规划标志、零阶复制/转置、两类间接变换、单轴归一化和原版算术内核收口，已删除 FFT 的 RustFFT 规划/执行后备。范围为固定 Siril 0.99.11 + FFTW 3.3.8 非 FMA SSE2/AVX、对齐交错复数 `f32`、二维 `FFTW_ESTIMATE=64` 及其派生规划，完整范围、可解性依据与 F1–F7 完成记录见 [DONE.md](DONE.md)。标量内核用独立复数 DFT 逐个验证正逆方向；CLI 不强制原版改选标量，不将 CLI 对照算作所有内核的实测。30 个原版实际执行的复数布局夹具逐位核对输出与原版估计成本，另有外层批次/尾段/复用 DFT 回归；FFT 单元 28/28、FFT/脚本调用者 19/19 通过。内核生成器仍为 `tools/generate_fftw_codelets.py`、`generate_fftw_direct2.py`、`generate_fftw_scalar.py`、`generate_fftw_twiddles.py`、`generate_fftw_scalar_twiddles.py`；运行时不编译或链接 C 库，整数频谱仍按原版 15 位有效数字持久化 `DFTNORM`。当前专项清单为 727 项 `passed`、其他套件 565 项 `not_run`，门禁退出码 0、`release_gate=false`；固定 FFT 范围完成不代替其他平台、GUI 或全项目验收。
+固定基线纯 Rust FFT 已完成规划标志、零阶复制/转置、两类间接变换、单轴归一化和原版算术内核收口，已删除 FFT 的 RustFFT 规划/执行后备。范围为固定 Siril 0.99.11 + FFTW 3.3.8 非 FMA SSE2/AVX、对齐交错复数 `f32`、二维 `FFTW_ESTIMATE=64` 及其派生规划，完整范围、可解性依据与 F1–F7 完成记录见 [DONE.md](DONE.md)。30 个原版复数布局夹具逐位核对输出与估计成本；CLI 不强制原版改选标量，不将 CLI 对照算作所有内核实测。内核生成器仍为 `tools/generate_fftw_codelets.py`、`generate_fftw_direct2.py`、`generate_fftw_scalar.py`、`generate_fftw_twiddles.py`、`generate_fftw_scalar_twiddles.py`；运行时不编译或链接 C 库，整数频谱按原版 15 位有效数字持久化 `DFTNORM`。固定 FFT 范围完成不代替其他平台、GUI 或全项目验收。
 
 ```powershell
 python tools/parity_stack.py --suite fft --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-fft-closure.json
 python tools/parity_checklist.py $ReferenceSource --report target/parity-fft-closure.json --candidate $Candidate > target/parity-fft-closure-checklist.json
 ```
+
+### 序列 MTF、数字显影与线性匹配
+
+```powershell
+python tools/parity_stack.py --suite tone --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-tone.json
+python tools/parity_checklist.py $ReferenceSource --report target/parity-tone.json --candidate $Candidate > target/parity-tone-checklist.json
+```
+
+也可分别运行 `--suite seqmtf`、`ddp`、`linear_match`，均纳入 `--suite all`。原版 CLI（包括 FIFO 模式）禁止 `ddp`，因此 DDP 数值对照使用同提交、未改动的原版 GUI，通过真实可访问命令框输入/激活，再与生产 Rust `Session` 交互接口比较。脚本禁止规则另由 CLI 错误用例验证，不把交互接口适配器算作产品 CLI。GUI oracle 需要 Linux/WSL 上的 Xvfb、D-Bus、python3-gi/Atspi 和 xdotool；拥有独立显示、会话总线与运行目录，记录原版二进制、实际 Glade 文件和适配器指纹，不修改原版标志或计算代码。
+
+专项 **278 项验收：263 项直接一致、15 项用户批准的 RGB 修正，0 项未批准失败**。序列 MTF 100 项、DDP GUI 数值 60 项、线性匹配 114 项及 4 项错误/模式边界；直接一致产物均为 0 像素差，仍要求整数精确、浮点绝对容差 `1e-7`。RGB 修正只在每个输出通道与独立原版单色拟合一致、原版首通道一致、布局/元数据一致时通过批准差异检查；原版未初始化尾部导致的错误值不作为算法目标。
+
+最终报告为 `target/parity-tone-final.json`，由相同二进制/比较器/夹具指纹的定向记录合并，保留组件报告来源；清单 `target/parity-tone-final-checklist.json` 为 263 项 `passed`、15 项 `approved_deviation`、其他套件 1292 项 `not_run`，退出码 0、`release_gate=false`。滤镜单元 55/55、解析单元 2/2、相关集成回归 82/82、CLI 构建及应用静态检查通过；不代替完整 GUI、格式或全项目验收。
+
+### 序列统计
+
+```powershell
+python tools/parity_stack.py --suite seqstat --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-seqstat-final.json
+python tools/parity_checklist.py $ReferenceSource --report target/parity-seqstat-final.json --candidate $Candidate > target/parity-seqstat-final-checklist.json
+```
+
+28 组专项为 **140 项直接一致、3 项已批准修正、0 项失败**。覆盖适用的 8/16/32f 单色/RGB、普通 FITS/FITSEQ/SER、Bayer CFA 活动及备份缓存、旧版序列升级、BASIC/MAIN/忽略选项、重复导出与覆盖、空选帧、空值图及输出失败。报告与序列缓存逐字节核对，包含原版的六位有效数字缓存精度和浮点 `-nan`；不将格式差异或非有限值静默排除。
+
+稀疏选帧按用户批准修复原版 `statistics.c` 的越界写入：原版按选中数量分配，却按原始帧位置索引。三类容器各独立核对五份报告和完整序列缓存，与原版全选结果逐帧投影完全一致，并保留原帧序号；不执行不安全的原版稀疏分支，不把投影验收冒充直接原版一致。清单须同时满足固定二进制指纹、全部六份产物、退出码和选帧索引约束才批准。
+
+66 项定向 Rust 测试、CLI 构建及 Python 比较器语法检查通过。专项清单仍有其他套件 1570 项 `not_run`，`release_gate=false`；这些结果不代替全量发布门禁。
+
+### 背景提取
+
+```powershell
+python tools/parity_stack.py --suite background --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-background-final.json
+python tools/parity_checklist.py $ReferenceSource --report target/parity-background-final.json --candidate $Candidate > target/parity-background-final-checklist.json
+```
+
+也可单独运行 `--suite subsky` 或 `--suite seqsubsky`，均纳入 `--suite all`。79 组中 **75 组直接一致、4 组用户批准的安全尺寸修正、0 组失败**。132 份图像/帧比较要求整数精确、浮点绝对容差 `1e-7`；实际浮点最大差 `1.49e-8`，元数据无差异。覆盖 1–4 阶、单色/RGB、8/16/32f 的适用容器组合、秩不足、采样不足、前缀、选帧、解析与错误边界。单图采样不足仍继续脚本；序列跳过失败帧，包含首帧失败与全部失败的 FITSEQ/SER 收尾。
+
+序列抖动使用两端生产 CLI 的真实当前 Unix 秒种子（原版 `time(NULL)`，Rust 系统时钟），不关闭抖动、不替换时钟、不通过适配器冒充 CLI。每次处理用已有命令时间戳围住；两端起止必须落在相同一秒才比较像素。只有时钟跨秒的样本可以重新对齐，数值差异不重试、不放宽容差。
+
+原版自动采样在宽度小于 20 时对零取模、高度小于 12 时发生无符号下溢；按用户批准，Rust 明确报错且不写输出、不改变输入，不执行原版危险分支。批准条件逐项绑定原版二进制指纹、输入尺寸、诊断、退出码和文件副作用。固定版本只提供多项式模型；背景 GUI 的采样编辑、显示及除法模式仍在 TODO。
+
+86 项定向 Rust 测试、CLI 构建和 Python 比较器语法检查通过；共享序列处理的 `seqmtf` 专项另有 **102/102 通过**，报告为 `target/parity-background-seqmtf-regression.json`。背景清单中其他套件 1713 项 `not_run`，`release_gate=false`；这些专项不代替全量发布验收。
+
+### 序列裁切与单图 WCS 裁切
+
+```powershell
+python tools/parity_stack.py --suite seqcrop --reference-wsl $Distro $ReferenceCli --candidate $Candidate > target/parity-seqcrop-final.json
+python tools/parity_checklist.py $ReferenceSource --report target/parity-seqcrop-final.json --candidate $Candidate > target/parity-seqcrop-final-checklist.json
+```
+
+`--suite seqcrop` 已纳入 `all`。115 组专项为 **92 组直接一致、23 组用户批准的安全修正、0 组失败**；151 份裁切图像/帧均为 **0 像素差**。覆盖适用的 8/16/32f 单色/RGB、普通 FITS/FITSEQ/SER、CFA、稀疏选帧、前缀、覆盖、全幅/单像素/边缘/非对称区域、C 整数解析及溢出、错误优先级和连续裁切→MTF→叠加。命令使用序列名或 `.seq` 名；按固定原版拒绝把 `.ser` 文件名当作序列名。输出描述符在原版对应的发现/加载阶段创建，层数延迟初始化行为亦核对。
+
+裁切产物要求整数精确、浮点绝对容差 `1e-7`、WCS 数值绝对容差 `1e-10`；显示截断浮点头沿用原版 TFLOAT 精度 `1e-7`。PC/CD、旋转与剪切矩阵、高赤纬、RA 跨零、旧式 CROTA、SIP 导出、缺 EQUINOX/CRPIX 与奇异矩阵均有对照，保留固定原版的 CRPIX 偏移及 TAN 输出行为；不冒充完整通用 WCS 实现。生产者身份分别验证，不将 Rust 伪装为原版品牌。
+
+21 组越界修正按用户批准，在原版 C `int` 坐标转换后检查整个区域，明确失败且不写输出、不改变输入；不执行原版越界读分支。合法的 32 位回绕坐标仍须与原版一致。另 2 组稀疏 CD 修正按 FITS 规则将缺失交叉项视为零，与显式补零的独立原版输入逐帧对照，不执行原版读取未初始化 CD 内存的分支。批准条件绑定固定原版指纹、原始参数/头、归一化区域、诊断、退出码、全部帧及文件副作用。
+
+74 组当前图像保留检查，分别在两端于 `seqcrop` 前后保存基线，要求同端布局、像素和完整解析头不变；仅将每次重新生成的 `DATE` 单独记录为保存时钟证据。跨端已有 `save` 的 WCS/截断值/来源生产者等规范化差异保存在 `preexisting_save_metadata_differences`，其余头及像素仍跨端核对；不将这些既有保存差异宣称为一致，通用 `save` 保持 TODO。单图 `crop` 调用者与全部裁切产物另行严格核对。
+
+122 项定向 Rust 测试、CLI 构建与 Python 比较器语法检查通过；几何调用者 **16/16**、共享序列 `seqmtf` **102/102** 原版回归通过。报告分别为 `target/parity-seqcrop-geometry-regression.json`、`target/parity-seqcrop-seqmtf-regression.json`。专项清单仍有其他套件 1792 项 `not_run`，`release_gate=false`；不代替全项目发布验收。
 
 ### CLI 启动选项
 

@@ -28,16 +28,8 @@
 
 ### 2.1 命令实现与剩余验收
 
-#### A. 拉伸、直方图与色彩处理（剩余 4 项）
-- [ ] `seqmtf sequencename low mid high [-prefix=]`（已接入批量 MTF、选帧及普通 FITS/FITSEQ/SER 输出；固定原版专项尚未验收）。
-- [ ] `ddp level coef sigma`（已移植核心与 Session 交互入口，保持原版脚本禁用规则；原版 GUI 批量数值对照尚未验收）。
-- [ ] `linear_match reference low high`（已接入 GSL 同序拟合与 CLI；RGB 按用户批准修正为独立通道计数，固定原版专项尚未验收）。
+#### A. 拉伸、直方图与色彩处理（剩余 1 项）
 - [ ] `visu low high`（已有参数校验，显示阈值状态与桌面联动待补）。
-
-#### B. 背景提取、噪声与图像增强 / 反卷积 / 频域（剩余 3 项）
-- [ ] `subsky degree`（尚未实现背景提取）。
-- [ ] `seqsubsky sequencename degree [-prefix=]`（尚未实现序列背景提取）。
-- [ ] `seqstat sequencename output [option]`（已有单通道 CSV 基础路径，原版列布局、选项与容器对照待补）。
 
 #### E. 坏点 / 美容修复与 X-Trans 修复（剩余 1 项）
 - [ ] `fix_xtrans`（浮点路径已有对照；整数随机抖动、机型和错误边界仍待对齐）。
@@ -50,10 +42,9 @@
 - [ ] `setmagseq` / `unsetmagseq`
 - [ ] `tilt`
 
-#### G. 几何变换与选区（3 条）
+#### G. 几何变换与选区（剩余 2 条）
 - [ ] `resample factor`（基础双线性缩放已接入；其他插值、原版像素与 WCS 行为待验收）。
 - [ ] `rotate degree [-nocrop]`（基础旋转已接入；`-nocrop`、画幅及 WCS 行为尚未对齐，当前会移除 WCS）。
-- [ ] `seqcrop sequencename x y width height [-prefix=]`（普通序列基础裁切已接入；容器、输出描述符及 WCS 验收待补）。
 
 #### I. 序列管理、转换与系统命令
 - [ ] `setcompress 0/1 [-type=] [q] [hscale_factor]`（压缩 FITS 写入尚未实现）。
@@ -75,8 +66,8 @@
   - [ ] WCS 关键字变换（`-norot -drizzle` 及 FITSEQ/SER 容器配准已完成并通过原版对照，见 [DONE.md](DONE.md)）
 - [ ] **`stack`**：
   - [ ] 其他未覆盖的参数组合与报错边界（如非法阈值、空筛选集、取消清理）（非归一化浮点 FITS 叠加、FITSEQ/SER 容器输入及 `-norot -drizzle` 叠加前 2× 升采样已完成并通过原版对照，见 [DONE.md](DONE.md)）
-- [ ] **`save`**：压缩 FITS 输出（RICE / GZIP1 / GZIP2 / HCOMPRESS）、扩展 HDU 保存、位深转换与保存选项、`setext` 联动。
-- [ ] **`crop` / `mirrorx` / `mirrory` / `rotatePi`**：带 WCS 的图像更新天体测量矩阵并重载 WCS；带扩展 HDU 的 FITS 处理；与交互选区/撤销栈联动。
+- [ ] **`save`**：普通保存的 WCS、显示截断值与 `PROGRAM` 等头信息规范化；压缩 FITS 输出（RICE / GZIP1 / GZIP2 / HCOMPRESS）、扩展 HDU 保存、位深转换与保存选项、`setext` 联动。
+- [ ] **`crop` / `mirrorx` / `mirrory` / `rotatePi`**：镜像与 180° 旋转的 WCS 矩阵更新及重载；四者的扩展 HDU FITS 处理、交互选区/撤销栈联动。`crop` 的固定原版 TAN WCS 更新与 `seqcrop` 已完成，见 [DONE.md](DONE.md)。
 - [ ] **`fmedian` / `rmgreen` / `fixbanding`**：边界宽度浮点 SIMD 边缘核查、单色/无效参数全覆盖错误用例。
 - [ ] **`load`**：多图 HEIF 交互选择、压缩 FITS 读取、扩展 HDU / 多平面 FITS、RAW 非 CFA RGB 路径、X-Trans 识别、ICC Profile 与 EXIF 读取（`src/core/exif.cpp`、`src/core/icc_profile.c`）。
 
@@ -122,7 +113,7 @@
 
 ### 4.3 天体测量、WCS 与星表标注（`src/algos/astrometry_solver.c`、`siril_wcs.c`、`annotate.c`、`search_objects.c`、`src/core/siril_world_cs.c`）
 - [ ] **解析版（Plate Solver）**：在线星表查询（NOMAD/APASS/TYCHO2/GAIA/PPMXL/Bright Stars）+ 焦距/像元尺寸计算 + 星点匹配求解 WCS
-- [ ] **WCS 读写与投影**：TAN/SIP 等 WCS 关键字解析、天球坐标 ↔ 像素坐标互转（光标实时显示 RA/Dec）
+- [ ] **WCS 读写与投影**：通用 TAN/SIP 等关键字解析、天球坐标 ↔ 像素坐标互转（光标实时显示 RA/Dec）；固定原版裁切中的 TAN 更新已完成，通用保存规范化、其他投影及交互功能仍待补。
 - [ ] **天体标注与检索**：Messier / NGC / IC / LDN / Sh2 / 亮星 / 用户星表叠加标注、罗盘方向指示、`search_objects` 对象检索
 - [ ] **WCS 网格叠加**（`win.wcs-grid`）
 
@@ -148,7 +139,7 @@
 ### 5.1 缺失的 28+ 个对话框与窗口（逐一对应 `siril3.glade`）
 - [ ] `histogram_dialog`：直方图变换（实时 MTF 滑块、黑/中/白点、自动拉伸 STF、对数刻度、剪裁像素百分比、通道联动）
 - [ ] `asinh_dialog`：Asinh 拉伸对话框（实时预览）
-- [ ] `background_extraction_dialog`：背景提取对话框（多项式阶数/RBF、网格自动采样点、鼠标手动增删采样点、叠加显示与减/除模式）
+- [ ] `background_extraction_dialog`：背景提取对话框（多项式阶数、网格自动采样点、鼠标手动增删采样点、叠加显示与减/除模式）
 - [ ] `color_calibration`：手动色彩校准 + 光度色彩校准（PCC）对话框
 - [ ] `linearmatch_dialog`：线性匹配对话框
 - [ ] `satu_dialog`：色彩饱和度对话框（全局与各色相区间）

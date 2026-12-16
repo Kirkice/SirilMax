@@ -21,6 +21,7 @@ import selectors
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 
 
@@ -65,8 +66,9 @@ class _NativeGuiEntry:
     def __init__(self, pid, environment, timeout):
         import gi
         gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi
+        from gi.repository import Atspi, GLib
         self.atspi = Atspi
+        self.glib = GLib
         Atspi.set_timeout(1000, 1000)
         Atspi.init()
         self.pid = pid
@@ -106,6 +108,17 @@ class _NativeGuiEntry:
         return self.startup_actions
 
     def ready(self):
+        try:
+            return self.find_entry()
+        except self.glib.Error as error:
+            # A busy starting GTK main loop is not a ready command entry.
+            # Only discovery is polled; errors during actual commands stay fatal.
+            if (error.domain == 'atspi_error' and error.code == 1
+                    and error.message == 'timeout from dbind'):
+                return False
+            raise
+
+    def find_entry(self):
         desktop = self.atspi.get_desktop(0)
         for index in range(desktop.get_child_count()):
             application = desktop.get_child_at_index(index)
@@ -264,6 +277,7 @@ def run_console(arguments, commands_file, startup_timeout=15.0, command_timeout=
     pending = bytearray()
     statuses = []
     entry = None
+    runtime = None
 
     def drain(timeout):
         for key, _ in selector.select(timeout):
@@ -301,7 +315,7 @@ def run_console(arguments, commands_file, startup_timeout=15.0, command_timeout=
 
     def service(argv, channel):
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, start_new_session=True)
+                                 stderr=subprocess.PIPE, start_new_session=True, env=child_env)
         services.append(child)
         for stream, name in ((child.stdout, channel), (child.stderr, 'stderr')):
             os.set_blocking(stream.fileno(), False)
@@ -360,6 +374,11 @@ def run_console(arguments, commands_file, startup_timeout=15.0, command_timeout=
             descriptors.append(pipe_fd)
             selector.register(pipe_fd, selectors.EVENT_READ, 'stdout')
         child_env = os.environ.copy()
+        if gui:
+            runtime = tempfile.TemporaryDirectory(prefix='siril-parity-runtime-')
+            child_env['XDG_RUNTIME_DIR'] = runtime.name
+            for key in ('AT_SPI_BUS_ADDRESS', 'DBUS_STARTER_ADDRESS', 'DBUS_STARTER_BUS_TYPE'):
+                child_env.pop(key, None)
         xserver = None
         if xvfb:
             # Abstract local sockets work with WSLg's read-only .X11-unix mount.
@@ -501,6 +520,8 @@ def run_console(arguments, commands_file, startup_timeout=15.0, command_timeout=
                 finally:
                     if lock_fd is not None:
                         os.close(lock_fd)
+                    if runtime is not None:
+                        runtime.cleanup()
         result['stdout'] = b''.join(output['stdout']).decode('utf-8', errors='replace')
         result['stderr'] = b''.join(output['stderr']).decode('utf-8', errors='replace')
     return result

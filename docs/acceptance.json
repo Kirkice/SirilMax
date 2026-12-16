@@ -1,5 +1,185 @@
 {
  "approved_deviations": {
+  "compare/seqcrop-sparse-cd-regular/sparse-cd": {
+   "approved_by": "user",
+   "check": "seqcrop-sparse-cd-uninitialized",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "zero_missing_cd_approved_deviation: absent CD matrix terms are deterministic zeros rather than native uninitialized stack values; verify selected crops against independently explicit-zero native inputs, never execute the undefined sparse-CD native path."
+  },
+  "compare/seqcrop-sparse-cd-fitseq/sparse-cd": {
+   "approved_by": "user",
+   "check": "seqcrop-sparse-cd-uninitialized",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "zero_missing_cd_approved_deviation: the same sparse-CD safety correction in FITSEQ, with complete explicit-zero native shadow pixel/WCS/cutoff comparisons."
+  },
+  "compare/seqcrop-bounds-regular-x-outside/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-regular-x-overrun/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-regular-y-overrun/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-regular-negative-x/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-regular-negative-y/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-regular-int32-negative/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-regular-u64-overflow/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-x-outside/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-x-overrun/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-y-overrun/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-negative-x/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-negative-y/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-int32-negative/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-fitseq-u64-overflow/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-x-outside/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-x-overrun/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-y-overrun/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-negative-x/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-negative-y/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-int32-negative/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/seqcrop-bounds-ser-u64-overflow/bounds": {
+   "approved_by": "user",
+   "check": "seqcrop-out-of-bounds",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140",
+   "reason": "safe_error_approved_deviation: reject normalized out-of-bounds crop coordinates before writes rather than executing native undefined memory access; preserve legitimate int32 coordinate wraps and raw-u64 width/height validation precedence."
+  },
+  "compare/background-single-small-width-d1/dimensions": {
+   "approved_by": "user",
+   "check": "background-small-dimensions",
+   "reason": "Approved explicit safe error for native background grid width<20 (modulo zero) or height<12 (unsigned underflow); do not execute unsafe native sampling.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/background-single-small-height-d1/dimensions": {
+   "approved_by": "user",
+   "check": "background-small-dimensions",
+   "reason": "Same user-approved safe rejection of unsafe native background dimensions.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/background-regular-small-width-d1/dimensions": {
+   "approved_by": "user",
+   "check": "background-small-dimensions",
+   "reason": "Same user-approved safe rejection through the sequence command.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/background-regular-small-height-d1/dimensions": {
+   "approved_by": "user",
+   "check": "background-small-dimensions",
+   "reason": "Same user-approved safe rejection through the sequence command.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/seqstat-sparse-regular-16-rgb/sparse-projection": {
+   "approved_by": "user",
+   "check": "seqstat-sparse-index-oob",
+   "reason": "Approved safe selected-frame export preserving descriptor indices. Native statistics.c:682 allocates selected-count rows but :703 indexes original frame positions, causing out-of-bounds writes for sparse selections. Compare every report/cache artifact to independent dense native rows, never claim a native sparse execution.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/seqstat-sparse-fitseq--32-mono/sparse-projection": {
+   "approved_by": "user",
+   "check": "seqstat-sparse-index-oob",
+   "reason": "Same approved sparse-selection bounds correction, verified by exact dense native report/cache projection on float FITSEQ.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
+  "compare/seqstat-sparse-ser-16-mono/sparse-projection": {
+   "approved_by": "user",
+   "check": "seqstat-sparse-index-oob",
+   "reason": "Same approved sparse-selection bounds correction, verified by exact dense native report/cache projection on WORD SER.",
+   "reference_sha256": "2f053a1b4d05451824656087b0e48fe043f554f73cd97f11dfdd45b803685140"
+  },
   "compare/cli-relative-script-no-fallback/relative-script-no-fallback": {
    "approved_by": "user",
    "check": "missing-relative-script",
@@ -239,7 +419,11 @@
   "command/ffti",
   "command/seqmtf",
   "command/ddp",
-  "command/linear_match"
+  "command/linear_match",
+  "command/seqstat",
+  "command/subsky",
+  "command/seqsubsky",
+  "command/seqcrop"
  ],
  "requirements": [
   {

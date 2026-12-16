@@ -888,20 +888,18 @@ def linear_match_fixture(path, target_bitpix, reference_bitpix, rgb, write_fit):
     return products
 
 
-def seqmtf_fixture(path, bitpix, rgb, container, write_fit):
-    """Return only single-image products; never feed multi-HDU FITS to read_fit.
-
-    Source payloads and descriptors are inputs, not products. SER cannot carry
-    FITS source metadata; generated SER-derived products must be checked against
-    native metadata, not the regular/FITSEQ source cards.
-    """
+def _sequence_fixture_inputs(path, bitpix, rgb, container, write_fit, frames=None,
+                             included=(True, False, True), width=17, height=19, metadata=()):
+    """Share the physical regular/FITSEQ/SER inputs, not command pipelines."""
     if container not in ('regular', 'fitseq', 'ser'):
         raise ValueError(f'unknown sequence container: {container}')
     if (bitpix, rgb, container) in SEQMTF_UNSUPPORTED:
         raise ValueError(f'unsupported seqmtf fixture: {bitpix}, rgb={rgb}, {container}')
-    width, height, channels = 17, 19, 3 if rgb else 1
+    channels = 3 if rgb else 1
     cards = _toning_cards(bitpix, width, height, channels)
-    frames = [_toning_values(bitpix, width, height, channels, frame) for frame in range(3)]
+    cards += list(metadata)
+    if frames is None:
+        frames = [_toning_values(bitpix, width, height, channels, frame) for frame in range(3)]
     write_fit(path / 'source.fit', cards, _stats_pixels(bitpix, frames[0]))
     if container == 'regular':
         for index, values in enumerate(frames, 1):
@@ -931,9 +929,14 @@ def seqmtf_fixture(path, bitpix, rgb, container, write_fit):
         payload = bytes(samples) if bitpix == 8 else struct.pack(f'<{len(samples)}H', *samples)
         (path / 'light_.ser').write_bytes(header.ljust(178, b'\0') + payload)
     (path / 'light_.seq').write_text(
-        f"S 'light_' {first} 3 2 {fixed} 0 3\n{tag}L {channels}\n" +
-        ''.join(f'I {first + index} {int(index != 1)}\n' for index in range(3)),
+        f"S 'light_' {first} 3 {sum(included)} {fixed} 0 3\n{tag}L {channels}\n" +
+        ''.join(f'I {first + index} {int(selected)}\n' for index, selected in enumerate(included)),
         encoding='ascii')
+
+
+def seqmtf_fixture(path, bitpix, rgb, container, write_fit):
+    """Export single-image products; never feed multi-HDU FITS to read_fit."""
+    _sequence_fixture_inputs(path, bitpix, rgb, container, write_fit)
     (path / 'stack.ssf').write_text(
         '\n'.join(('requires 0.99.11', 'set32bits') + SEQMTF_PIPELINE) + '\n',
         encoding='ascii')
@@ -942,3 +945,249 @@ def seqmtf_fixture(path, bitpix, rgb, container, write_fit):
         products += [f'{prefix}light_{index:05}'
                      for prefix in ('mtf_', 'custom_', 'chain_mtf_') for index in (1, 3)]
     return ['preserved'] + products + ['default_sum', 'custom_sum', 'chain_sum']
+
+
+SEQSTAT_PRODUCTS = ('basic.tsv', 'main.tsv', 'cached.tsv', 'fallback.tsv',
+                    'overwrite.tsv', 'light_.seq')
+
+
+def seqstat_fixture(path, bitpix, rgb, container, selection, write_fit):
+    width, height, channels = 17, 19, 3 if rgb else 1
+    frames = [_toning_values(bitpix, width, height, channels, frame) for frame in range(3)]
+    for channel in range(channels):
+        frames[0][channel * width * height] = 0
+        constant = (0.1 * (channel + 1)) if bitpix == -32 else (45 + channel * 25 if bitpix == 8 else 12000 + channel * 3000)
+        frames[1][channel * width * height:(channel + 1) * width * height] = [constant] * (width * height)
+        frames[2][(channel + 1) * width * height - 1] = 1.0 if bitpix == -32 else 255 if bitpix == 8 else 65535
+    if selection == 'null':
+        frames = [[0] * len(frame) for frame in frames]
+    included = {'all': (True, True, True), 'prefix': (True, True, False),
+                'sparse': (True, False, True), 'none': (False, False, False),
+                'null': (True, True, True), 'output': (True, True, True),
+                'cfa': (True, True, True), 'legacy0': (True, True, True),
+                'legacy1': (True, True, True), 'legacy2': (True, True, True)}[selection]
+    _sequence_fixture_inputs(path, bitpix, rgb, container, write_fit, frames, included)
+    if selection == 'cfa':
+        raw = bytearray((path / 'light_.ser').read_bytes())
+        struct.pack_into('<I', raw, 18, 8 if bitpix == 8 else 11)
+        (path / 'light_.ser').write_bytes(raw)
+        norm, mean = (255, 80) if bitpix == 8 else (65535, 18000)
+        with (path / 'light_.seq').open('a', encoding='ascii') as sidecar:
+            sidecar.write(f'M0-0 323 322 123 124 1 2 3 4 5 6 0 999 {norm} 7\n')
+            sidecar.write(f'M*-1 323 323 {mean} {mean} 0 0 0 0 17 19 {mean} {mean} {norm} 0\n')
+    if selection.startswith('legacy'):
+        version = int(selection[-1])
+        suffix = f' {version}' if version else ''
+        registration = {0: '1 2 3 4 5 6 0.5', 1: '1 2 3 4 5 0.5', 2: '1 2 3 4 0.5'}[version]
+        (path / 'light_.seq').write_text(
+            f"S 'light_' 1 3 3 5 0{suffix}\nL 1\n" +
+            ''.join(f'I {index} 1 10 11 12 13 14 15 16 17 18 19\n' for index in (1, 2, 3)) +
+            ''.join(f'R0 {registration}\n' for _ in range(3)), encoding='ascii')
+    (path / 'overwrite.tsv').write_text('old report\n', encoding='ascii')
+    if selection in ('none', 'null', 'output'):
+        target = 'missing/report.tsv' if selection == 'output' else 'report.tsv'
+        (path / 'stack.ssf').write_text(
+            f'requires 0.99.11\nsetcpu 1\nseqstat light_ {target} main\n', encoding='ascii')
+        return ['status', 'light_.seq'] if selection == 'output' else ['status', 'report.tsv', 'light_.seq']
+    pipeline = [
+        'requires 0.99.11', 'setcpu 1',
+        'seqstat light_ basic.tsv',
+        'seqstat light_ main.tsv main',
+        'seqstat light_ cached.tsv main',
+        'seqstat light_ fallback.tsv MAIN main',
+        'seqstat light_ overwrite.tsv',
+    ]
+    (path / 'stack.ssf').write_text('\n'.join(pipeline) + '\n', encoding='ascii')
+    return list(SEQSTAT_PRODUCTS)
+
+
+SEQCROP_BOUNDS = {
+    'x-outside': ('18', '0', '1', '1'),
+    'x-overrun': ('16', '0', '2', '1'),
+    'y-overrun': ('0', '18', '1', '2'),
+    'negative-x': ('-1', '0', '1', '1'),
+    'negative-y': ('0', '-1', '1', '1'),
+    'int32-negative': ('2147483648', '0', '1', '1'),
+    'u64-overflow': ('18446744073709551616', '0', '1', '1'),
+}
+SEQCROP_ERRORS = {
+    'zero-width': (('0', '0', '0', '1'), 'width and height must be greater than 0'),
+    'zero-height': (('0', '0', '1', '0'), 'width and height must be greater than 0'),
+    'wide': (('0', '0', '18', '1'), 'must be less than 17 and 19'),
+    'tall': (('0', '0', '1', '20'), 'must be less than 17 and 19'),
+    'negative-width': (('0', '0', '-1', '1'), 'must be less than 17 and 19'),
+    'wrapped-width': (('0', '0', '4294967297', '1'), 'must be less than 17 and 19'),
+    'overflow-width': (('0', '0', '18446744073709551616', '1'), 'must be less than 17 and 19'),
+    'nonnumeric-width': (('0', '0', 'junk', '1'), 'width and height must be greater than 0'),
+    'size-before-prefix': (('0', '0', '18', '1'), 'must be less than 17 and 19'),
+    'empty-prefix': (('2', '3', '9', '11'), 'Missing argument to -prefix='),
+    'none': (('2', '3', '9', '11'), 'No image selected for processing'),
+    'missing-geometry': ((), 'Usage: seqcrop'),
+    'missing-sequence': (('2', '3', '9', '11'), 'Error in line 4:'),
+    'non-sequence': (('2', '3', '9', '11'), 'Error in line 4:'),
+    'ser-file-argument': (('2', '3', '9', '11'), 'Error in line 4:'),
+    'sequence-before-size': (('0', '0', '0', '0'), 'Error in line 4:'),
+}
+SEQCROP_WCS = ('cd', 'cd-rotated', 'cd-sheared', 'pc', 'pc-sheared',
+               'high-dec', 'ra-wrap', 'legacy', 'sip', 'missing-equinox',
+               'singular', 'no-crpix')
+
+
+def seqcrop_wcs_cards(variant):
+    """Real celestial headers; expected outputs always come from the native CLI."""
+    ra, dec = (359.9999, 21.5) if variant == 'ra-wrap' else (
+        (32.5, 89.8) if variant == 'high-dec' else (123.4, -22.3))
+    cards = [('CTYPE1', "'RA---TAN-SIP'" if variant == 'sip' else "'RA---TAN'"),
+             ('CTYPE2', "'DEC--TAN-SIP'" if variant == 'sip' else "'DEC--TAN'"),
+             ('CUNIT1', "'deg'"), ('CUNIT2', "'deg'"),
+             ('CRVAL1', str(ra)), ('CRVAL2', str(dec)),
+             ('RA', str(ra)), ('DEC', str(dec)),
+             ('OBJCTRA', "'08 13 36.000'"), ('OBJCTDEC', "'-22 18 00.00'"),
+             ('RADESYS', "'ICRS'"), ('PLTSOLVD', 'T')]
+    if variant != 'missing-equinox':
+        cards.append(('EQUINOX', '2000'))
+    if variant != 'no-crpix':
+        cards += [('CRPIX1', '9.25'), ('CRPIX2', '10.75')]
+    if variant.startswith('pc'):
+        matrix = (1, .23, -.11, 1.03) if variant == 'pc-sheared' else (
+            .857167300702112, -.515038074910054, .515038074910054, .857167300702112)
+        cards += [('CDELT1', '-0.00031'), ('CDELT2', '0.00029')]
+        cards += [(key, str(value)) for key, value in zip(
+            ('PC1_1', 'PC1_2', 'PC2_1', 'PC2_2'), matrix)]
+    elif variant == 'legacy':
+        cards += [('CDELT1', '-0.00031'), ('CDELT2', '0.00029'), ('CROTA2', '31')]
+    else:
+        matrix = {
+            'cd-rotated': (-.000265721863217655, .000159661803222117,
+                           .000149361041723916, .000248578517203612),
+            'cd-sheared': (-.00027, .000091, .000017, .00028),
+            'high-dec': (-.0031, .0007, .0004, .0029),
+            'ra-wrap': (-.01, .002, .001, .009),
+            'singular': (-.0003, .0006, -.0001, .0002),
+            'sparse-cd': (-.00027, 0, 0, .00028),
+            'sparse-cd-shadow': (-.00027, 0, 0, .00028),
+        }.get(variant, (-.00027, .000031, .000017, .00028))
+        cards += [(key, str(value)) for key, value in zip(
+            ('CD1_1', 'CD1_2', 'CD2_1', 'CD2_2'), matrix)
+                  if variant != 'sparse-cd' or key not in ('CD1_2', 'CD2_1')]
+    if variant == 'sip':
+        cards += [('A_ORDER', '2'), ('B_ORDER', '2'), ('AP_ORDER', '2'), ('BP_ORDER', '2'),
+                  ('A_2_0', '0.00012'), ('A_1_1', '-0.00003'), ('A_0_2', '0.00004'),
+                  ('B_2_0', '-0.00002'), ('B_1_1', '0.00005'), ('B_0_2', '-0.00011'),
+                  ('AP_2_0', '-0.00012'), ('BP_0_2', '0.00011')]
+    return cards
+
+
+def seqcrop_fixture(path, bitpix, rgb, container, variant, write_fit):
+    included = ((True, True, True) if variant == 'all' else
+                (False, False, False) if variant == 'none' else (True, False, True))
+    metadata = [('INSTRUME', "'Parity camera'"), ('TELESCOP', "'Parity telescope'"),
+                ('OBSERVER', "'Crop observer'"), ('FILTER', "'Luminance'"),
+                ('FOCALLEN', '510'), ('APERTURE', '80'), ('CCD-TEMP', '-10.5'),
+                ('GAIN', '120'), ('OFFSET', '25'), ('ISOSPEED', '400')]
+    scale = 1 if bitpix < 0 else 255 if bitpix == 8 else 65535
+    metadata += [('MIPS-LO', str(.08 if bitpix < 0 else round(.08 * scale))),
+                 ('MIPS-HI', str(.8 if bitpix < 0 else round(.8 * scale))),
+                 ('DATAMIN', '0'), ('DATAMAX', str(scale))]
+    if bitpix < 0:
+        metadata += [('MIPS-FLO', '0.08'), ('MIPS-FHI', '0.8')]
+    if variant.startswith('wcs-sparse-cd'):
+        observing_metadata = list(metadata)
+    if variant.startswith('wcs-'):
+        metadata += seqcrop_wcs_cards(variant[4:])
+    if variant == 'cfa' and container != 'ser':
+        metadata += [('BAYERPAT', "'RGGB'"), ('XBAYROFF', '1'),
+                     ('YBAYROFF', '0'), ('ROWORDER', "'BOTTOM-UP'")]
+    _sequence_fixture_inputs(path, bitpix, rgb, container, write_fit,
+                             included=included, metadata=metadata)
+    if variant.startswith('wcs-sparse-cd'):
+        # Keep the displayed/single-crop image unrelated to the sparse sequence
+        # WCS, so neither native preservation nor its caller enters that defect.
+        channels = 3 if rgb else 1
+        write_fit(path / 'source.fit',
+                  _toning_cards(bitpix, 17, 19, channels) + observing_metadata,
+                  _stats_pixels(bitpix, _toning_values(bitpix, 17, 19, channels)))
+    if variant == 'cfa' and container == 'ser':
+        raw = bytearray((path / 'light_.ser').read_bytes())
+        struct.pack_into('<I', raw, 18, 8 if bitpix == 8 else 11)
+        (path / 'light_.ser').write_bytes(raw)
+    region = {'full': ('0', '0', '17', '19'), 'one': ('16', '18', '1', '1'),
+              'edge': ('0', '8', '17', '11'),
+              'numeric-prefix': ('2junk', '3.9', '9tail', '11tail'),
+              'numeric-zero': ('junk', 'junk', '9', '11'),
+              'numeric-wrap': ('4294967298', '4294967299', '9', '11'),
+              'numeric-negative-wrap': ('-4294967296', '0', '9', '11'),
+              'numeric-plus': ('+2', '+3', '+9', '+11')}.get(variant, ('2', '3', '9', '11'))
+    if variant in SEQCROP_BOUNDS:
+        region = SEQCROP_BOUNDS[variant]
+    if variant in SEQCROP_ERRORS:
+        region = SEQCROP_ERRORS[variant][0]
+    sequence = ('light_.ser' if variant == 'ser-file-argument' else
+                'source.fit' if variant == 'non-sequence' else
+                'absent_' if variant in ('missing-sequence', 'sequence-before-size') else 'light_')
+    options = (' -prefix=discard_ -filter-included -filter-fwhm=0% ignored-option -prefix=custom_'
+               if variant == 'prefix' else
+               ' -prefix=' if variant in ('empty-prefix', 'size-before-prefix') else '')
+    valid = variant not in SEQCROP_ERRORS and variant not in SEQCROP_BOUNDS
+    lines = ['requires 0.99.11', 'setcpu 1', 'load source.fit']
+    if valid:
+        lines.append('save current_before.fit')
+    lines.append(f'seqcrop {sequence} {" ".join(region)}{options}')
+    if valid:
+        lines += ['save preserved.fit']
+        if variant == 'chain':
+            lines += ['seqcrop cropped_light_ 1 1 4 5 -prefix=chain_',
+                      'seqmtf chain_cropped_light_ 0.08 0.35 0.92',
+                      'stack mtf_chain_cropped_light_ sum -out=downstream.fit']
+        # An independent single-image crop is a caller regression, not a pixel golden.
+        normalized = [(int(value) & 0xffffffff) for value in region] if variant in (
+            'numeric-wrap', 'numeric-negative-wrap', 'numeric-plus') else (
+                [0, 0, 9, 11] if variant == 'numeric-zero' else
+                [2, 3, 9, 11] if variant == 'numeric-prefix' else region)
+        lines += ['load source.fit', 'crop ' + ' '.join(map(str, normalized)), 'save single.fit']
+    if variant == 'overwrite':
+        outputs = ([f'cropped_light_{index:05}.fit' for index in (1, 3)]
+                   if container == 'regular' else ['cropped_light_.' + ('ser' if container == 'ser' else 'fit')])
+        for name in outputs:
+            (path / name).write_bytes(b'obsolete crop output\n')
+    (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='ascii')
+    return ['bounds' if variant in SEQCROP_BOUNDS else
+            'sparse-cd' if variant == 'wcs-sparse-cd' else 'seqcrop']
+
+
+def background_fixture(path, bitpix, rgb, container, degree, variant, write_fit):
+    """One native background command per run, bracketed by real epoch logs."""
+    width, height = {'small-width': (16, 80), 'small-height': (96, 8),
+                     'rank-deficient': (32, 13)}.get(variant, (96, 80))
+    channels = 3 if rgb else 1
+    frames = []
+    for frame in range(3):
+        values = []
+        for channel in range(channels):
+            for y in range(height):
+                for x in range(width):
+                    z = (0.15 + 0.025 * channel + 0.004 * frame + 0.0007 * x
+                         + 0.0003 * y + 0.000001 * x * y + 0.00000002 * x**3
+                         + 0.00000000007 * y**4)
+                    if (x - 53)**2 + (y - 42)**2 < 25:
+                        z += 0.35
+                    if variant == 'null' or (variant == 'partial' and frame == 0):
+                        z = 0.0
+                    values.append(z if bitpix == -32 else round(z * (255 if bitpix == 8 else 65535)))
+        frames.append(values)
+    is_sequence = container != 'single'
+    included = (False, False, False) if variant == 'none' else (True, False, True)
+    _sequence_fixture_inputs(path, bitpix, rgb, container if is_sequence else 'regular',
+                             write_fit, frames, included, width, height)
+    lines = ['requires 0.99.11', 'setcpu 1']
+    if variant != 'no-image':
+        lines.append('load source.fit')
+    if is_sequence:
+        prefix = 'custom_' if variant == 'prefix' else 'bkg_'
+        options = ' -prefix=custom_ ignored-option' if variant == 'prefix' else ' -prefix=' if variant == 'empty-prefix' else ''
+        lines += [f'seqsubsky light_ {degree}{options}', 'requires 0.99.11',
+                  'save preserved.fit']
+    else:
+        lines += [f'subsky {degree}', 'requires 0.99.11', 'save corrected.fit']
+    (path / 'stack.ssf').write_text('\n'.join(lines) + '\n', encoding='ascii')
+    return ['dimensions'] if variant.startswith('small-') else ['background']

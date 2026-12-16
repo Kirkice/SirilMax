@@ -5,6 +5,8 @@
 
 mod denoise;
 mod ops;
+#[path = "crop_wcs.rs"]
+mod crop_wcs;
 pub use ops::ImageOp;
 
 use std::{
@@ -263,6 +265,16 @@ impl FitsImage {
                 let ext = make_card("XTENSION", "'IMAGE   '");
                 writer.write_all(&ext)?;
                 header_bytes += 80;
+                continue;
+            }
+            if !as_extension && &card[..8] == b"XTENSION" {
+                writer.write_all(&make_card("SIMPLE", "T"))?;
+                header_bytes += 80;
+                continue;
+            }
+            if !as_extension && self.header.contains_key("XTENSION")
+                && matches!(&card[..8], b"PCOUNT  " | b"GCOUNT  ")
+            {
                 continue;
             }
             if as_extension && !inserted_ext_meta && &card[..3] == b"END" {
@@ -709,7 +721,17 @@ impl FitsImage {
                 self.width, self.height
             )));
         };
-        self.check_geometry()?;
+        // Cropping is a lossless storage operation, including HDR float samples.
+        // Keep the stricter WCS/range guard on mirrors and rotations.
+        if self.has_extensions
+            || self.blank.is_some()
+            || !(self.unscaled_float() || self.unscaled_integer() && !self.signed_short())
+        {
+            return Err(unsupported(
+                "crop requires unsigned 8/16-bit or unscaled 32-bit FITS",
+            ));
+        }
+        let wcs = crop_wcs::CropWcs::read(self);
         let old_stride = self.width as usize;
         let first_row = (self.height - bottom) as usize;
         let plane_len = old_stride * self.height as usize;
@@ -723,34 +745,32 @@ impl FitsImage {
             }
         }
         self.samples.truncate(to);
+        let shift = [f64::from(x), f64::from(self.height) - f64::from(h) - f64::from(y) - 1.0];
         self.width = w;
         self.height = h;
         for (key, size) in [("NAXIS1", w), ("NAXIS2", h)] {
             let size = size.to_string();
             self.set_card(key, &size, &size);
         }
-        self.min_max = self
-            .samples
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .fold(None, |range: Option<(f64, f64)>, v| {
-                Some(range.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
-            })
-            .unwrap_or((0.0, 0.0));
-        // Cutoffs describe the old region; a reader can derive them from the new image.
-        let stale = [
-            "MIPS-LO", "MIPS-HI", "CWHITE", "CBLACK", "DATAMIN", "DATAMAX",
-        ];
-        self.header.retain(|k, _| !stale.contains(&k.as_str()));
-        self.cards.retain(|card| {
-            !stale.contains(
-                &std::str::from_utf8(&card[..8])
-                    .unwrap_or_default()
-                    .trim_end(),
-            )
-        });
+        self.refresh_range();
+        wcs.write_cropped(self, shift);
+        crop_wcs::crop_cutoffs(self);
+        self.set_card("PROGRAM", "Siril Max", "'Siril Max'");
         Ok(())
+    }
+
+    /// Reset CLI single-image display levels, without changing sequence-frame
+    /// cutoffs. Native process_save takes these from zero-initialized UI layers
+    /// whose initialization callbacks are disabled in script/headless mode.
+    pub(crate) fn clear_display_cutoffs(&mut self) {
+        let cutoffs = [
+            "MIPS-HI", "MIPS-LO", "MIPS-FHI", "MIPS-FLO",
+            "CWHITE", "CBLACK", "DATAMAX", "DATAMIN",
+        ];
+        self.header.retain(|key, _| !cutoffs.contains(&key.as_str()));
+        self.cards.retain(|card| {
+            !cutoffs.contains(&std::str::from_utf8(&card[..8]).unwrap_or_default().trim_end())
+        });
     }
 
     fn check_geometry(&self) -> io::Result<()> {

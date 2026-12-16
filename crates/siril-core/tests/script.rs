@@ -265,13 +265,11 @@ fn seqstat_writes_csv_with_frame_statistics() {
     
     let csv_content = fs::read_to_string(frames_dir.join(csv_path)).unwrap();
     let lines: Vec<&str> = csv_content.lines().collect();
-    assert_eq!(lines[0], "Frame,Mean,Median,Sigma,AvgDev,Min,Max");
-    // Frame 0 (10): Mean 10, Median 10, Sigma 0, AvgDev 0, Min 10, Max 10
-    assert!(lines[1].contains("0,10,10,0,0,10,10"));
-    // Frame 1 (20)
-    assert!(lines[2].contains("1,20,20,0,0,20,20"));
-    // Frame 2 (30)
-    assert!(lines[3].contains("2,30,30,0,0,30,30"));
+    assert_eq!(lines, [
+        "image\tchan\tmean\tmedian\tsigma\tmin\tmax\tnoise",
+        "1\t0\t1.525902e-04\t1.525902e-04\t0.000000e+00\t1.525902e-04\t1.525902e-04\t0.000000e+00",
+        "2\t0\t3.051804e-04\t3.051804e-04\t0.000000e+00\t3.051804e-04\t3.051804e-04\t0.000000e+00",
+    ]);
 }
 
 #[test]

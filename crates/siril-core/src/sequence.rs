@@ -66,6 +66,43 @@ fn seq_stat_number(value: f64) -> String {
     }
 }
 
+// Unlike normalization's missing-value formatter, native statistics preserve
+// nonfinite values, including the negative NaN produced by float variance.
+fn seq_statistics_number(value: f64) -> String {
+    if value.is_nan() {
+        if value.is_sign_negative() { "-nan" } else { "nan" }.to_owned()
+    } else if value.is_infinite() {
+        if value.is_sign_negative() { "-inf" } else { "inf" }.to_owned()
+    } else {
+        seq_stat_number(value)
+    }
+}
+
+// Numeric channels precede the CFA backup, as in writeseqfile().
+fn statistics_key(key: &str) -> Option<(u8, usize)> {
+    let (channel, index) = key.strip_prefix('M')?.split_once('-')?;
+    let channel = match channel.as_bytes() {
+        [digit @ b'0'..=b'9'] => digit - b'0',
+        b"*" => 10,
+        _ => return None,
+    };
+    Some((channel, index.parse().ok()?))
+}
+
+fn statistics_record_key(record: &Record) -> Option<(u8, usize)> {
+    let Record::Other(line) = record else {
+        return None;
+    };
+    statistics_key(line.split_ascii_whitespace().next()?)
+}
+
+fn statistics_count(value: &str) -> Option<usize> {
+    match value {
+        "-1" => Some(usize::MAX),
+        _ => value.parse().ok(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Frame {
     number: i32,
@@ -432,17 +469,7 @@ impl Sequence {
             ));
         }
         self.version = Some(3);
-        if self.layers.is_none_or(|layers| layers <= 0) {
-            self.layers = Some(channels as i32);
-            self.records.retain(|record| !matches!(record, Record::Other(line) if line.split_ascii_whitespace().next() == Some("L")));
-            let header = self
-                .records
-                .iter()
-                .position(|record| matches!(record, Record::Header))
-                .unwrap();
-            self.records
-                .insert(header + 1, Record::Other(format!("L {channels}")));
-        }
+        self.initialize_statistics_layout(channels);
         self.records.extend(
             rows.iter()
                 .map(|[x, y, fwhm, weighted, roundness, quality]| {
@@ -559,6 +586,187 @@ impl Sequence {
         }
         metrics.resize(self.frames.len(), [0.0; 4]);
         Ok(metrics)
+    }
+
+    pub(crate) fn set_statistics_layers(&mut self, layers: usize) -> io::Result<()> {
+        if !matches!(layers, 1 | 3) {
+            return Err(invalid("invalid statistics layer count"));
+        }
+        self.set_layer_record(layers as i32);
+        Ok(())
+    }
+
+    /// A newly discovered processed sequence defers channel detection until load.
+    pub(crate) fn defer_layer_detection(&mut self) {
+        self.set_layer_record(-1);
+    }
+
+    fn set_layer_record(&mut self, layers: i32) {
+        if self.layers != Some(layers) {
+            self.layers = Some(layers);
+            if let Some(Record::Other(line)) = self.records.iter_mut().find(|record| {
+                matches!(record, Record::Other(line) if line.split_ascii_whitespace().next() == Some("L"))
+            }) {
+                *line = format!("L {layers}");
+            } else {
+                let header = self.records.iter()
+                    .position(|record| matches!(record, Record::Header)).unwrap();
+                self.records.insert(header + 1, Record::Other(format!("L {layers}")));
+            }
+        }
+    }
+
+    /// Fill the layer header after the caller has opened an image. No image
+    /// reads or version changes are needed; old registration layouts stay valid.
+    fn initialize_statistics_layout(&mut self, channels: usize) {
+        if self.layers.is_none_or(|layers| layers <= 0) {
+            self.layers = Some(channels as i32);
+            self.records.retain(|record| !matches!(record, Record::Other(line) if line.split_ascii_whitespace().next() == Some("L")));
+            let header = self
+                .records
+                .iter()
+                .position(|record| matches!(record, Record::Header))
+                .unwrap();
+            self.records
+                .insert(header + 1, Record::Other(format!("L {channels}")));
+        }
+    }
+
+    pub(crate) fn cached_statistics(
+        &self,
+        cfa: bool,
+        index: usize,
+        layer: usize,
+        float_image: bool,
+    ) -> Option<crate::stats::Stats> {
+        use crate::stats::{NULL_STATS, Stats};
+        let frame = self.frames.get(index)?;
+        let mut cached = None;
+        // Like the native reader, later M records override earlier records.
+        for record in &self.records {
+            if statistics_record_key(record) != Some((if cfa { 10 } else { u8::try_from(layer).ok()? }, index)) {
+                continue;
+            }
+            let Record::Other(line) = record else {
+                unreachable!();
+            };
+            let mut fields = line.split_ascii_whitespace().skip(1);
+            let total = statistics_count(fields.next()?)?;
+            let ngoodpix = statistics_count(fields.next()?)?;
+            let mut values = [NULL_STATS; 12];
+            for value in &mut values {
+                *value = fields.next()?.parse().ok()?;
+            }
+            cached = Some((total, ngoodpix, values));
+        }
+        let (total, ngoodpix, values) = cached.or_else(|| {
+            if layer != 0 || frame.legacy_data.is_empty() {
+                return None;
+            }
+            let mut values = [NULL_STATS; 12];
+            for (value, text) in values.iter_mut().zip(&frame.legacy_data) {
+                *value = text.parse().ok()?;
+            }
+            Some((usize::MAX, usize::MAX, values))
+        })?;
+        Some(Stats {
+            total,
+            ngoodpix,
+            mean: values[0],
+            median: values[1],
+            sigma: values[2],
+            avg_dev: values[3],
+            mad: values[4],
+            sqrt_bwmv: values[5],
+            min: values[8],
+            max: values[9],
+            norm_value: values[10],
+            bgnoise: values[11],
+            float_image,
+        })
+    }
+
+    pub(crate) fn invalidate_statistics(&mut self, cfa: bool, index: usize, layer: usize) {
+        self.records.retain(|record| statistics_record_key(record) != Some((if cfa { 10 } else { layer as u8 }, index)));
+        if layer == 0 {
+            self.frames[index].legacy_data.clear();
+        }
+    }
+
+    pub(crate) fn update_statistics(
+        &mut self,
+        cfa: bool,
+        index: usize,
+        layer: usize,
+        stat: &crate::stats::Stats,
+    ) {
+        let key = (if cfa { 10 } else { layer as u8 }, index);
+        // Location/scale belong to normalization, not seqstat. Retain even their
+        // spelling when updating an existing row.
+        let previous = self.records.iter().rev().find_map(|record| {
+            if statistics_record_key(record) != Some(key) {
+                return None;
+            }
+            let Record::Other(line) = record else {
+                unreachable!();
+            };
+            let mut fields = line.split_ascii_whitespace().skip(9);
+            Some((fields.next()?.to_owned(), fields.next()?.to_owned()))
+        });
+        let (location, scale) = previous.unwrap_or_else(|| {
+            if layer == 0 && self.frames[index].legacy_data.len() == 10 {
+                let values = &self.frames[index].legacy_data;
+                (values[6].clone(), values[7].clone())
+            } else {
+                ("-999999".to_owned(), "-999999".to_owned())
+            }
+        });
+        let count = |n: usize| {
+            if n == usize::MAX { "-1".to_owned() } else { n.to_string() }
+        };
+        let tag = if cfa { '*' } else { char::from(b'0' + layer as u8) };
+        let mut line = format!("M{tag}-{index} {} {}", count(stat.total), count(stat.ngoodpix));
+        for value in [
+            stat.mean, stat.median, stat.sigma, stat.avg_dev, stat.mad, stat.sqrt_bwmv,
+        ] {
+            line.push(' ');
+            line.push_str(&seq_statistics_number(value));
+        }
+        line.push(' ');
+        line.push_str(&location);
+        line.push(' ');
+        line.push_str(&scale);
+        for value in [stat.min, stat.max, stat.norm_value, stat.bgnoise] {
+            line.push(' ');
+            line.push_str(&seq_statistics_number(value));
+        }
+        self.records.retain(|record| statistics_record_key(record) != Some(key));
+        let position = self.records.iter().position(|record| {
+            statistics_record_key(record).is_some_and(|other| other > key)
+        }).unwrap_or(self.records.len());
+        self.records.insert(position, Record::Other(line));
+        // Imported descriptors need not already be in native numeric order.
+        // Leave every non-statistics record in place while ordering M slots.
+        let mut previous = None;
+        let ordered = self.records.iter().filter_map(statistics_record_key).all(|key| {
+            let ordered = previous.is_none_or(|previous| previous <= key);
+            previous = Some(key);
+            ordered
+        });
+        if !ordered {
+            let mut rows = Vec::new();
+            let mut positions = Vec::new();
+            for (position, record) in self.records.iter_mut().enumerate() {
+                if statistics_record_key(record).is_some() {
+                    positions.push(position);
+                    rows.push(std::mem::replace(record, Record::Other(String::new())));
+                }
+            }
+            rows.sort_by_key(|record| statistics_record_key(record).unwrap());
+            for (position, row) in positions.into_iter().zip(rows) {
+                self.records[position] = row;
+            }
+        }
     }
 
     pub(crate) fn update_normalization_statistics(
@@ -702,6 +910,121 @@ impl Sequence {
                     writeln!(writer)?;
                 }
                 Record::Other(line) => writeln!(writer, "{line}")?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Statistics commands use writeseqfile(), rather than the preserving
+    /// descriptor writer used by unrelated commands.
+    pub(crate) fn save_statistics(&self, path: &Path, overwrite: bool, cfa: bool) -> io::Result<()> {
+        crate::output::write_atomic(path, overwrite, |writer| self.write_statistics(writer, cfa))
+    }
+
+    fn write_statistics(&self, mut writer: impl Write, cfa: bool) -> io::Result<()> {
+        use crate::stats::NULL_STATS;
+        // The native reader initializes legacy I statistics before reading the
+        // indexed M records. Later M rows replace the same image/channel.
+        let mut statistics = std::collections::BTreeMap::new();
+        for (index, frame) in self.frames.iter().enumerate() {
+            if !frame.legacy_data.is_empty() {
+                let mut values = [NULL_STATS; 12];
+                for (value, text) in values.iter_mut().zip(&frame.legacy_data) {
+                    *value = text.parse::<f64>().map_err(|_| invalid("invalid legacy statistics"))?;
+                }
+                statistics.insert((if cfa { 10u8 } else { 0u8 }, index), (-1i64, -1i64, values));
+            }
+        }
+        let mut registration: std::collections::BTreeMap<u8, Vec<[f64; 6]>> =
+            std::collections::BTreeMap::new();
+        let mut upscale = 1.0;
+        for record in &self.records {
+            let Record::Other(line) = record else {
+                continue;
+            };
+            let mut fields = line.split_ascii_whitespace();
+            let Some(key) = fields.next() else {
+                continue;
+            };
+            if let Some((channel, index)) = statistics_key(key) {
+                let total: i64 = read_field(&mut fields).ok_or_else(|| invalid("invalid statistics total"))?;
+                let good: i64 = read_field(&mut fields).ok_or_else(|| invalid("invalid statistics good count"))?;
+                let mut values = [NULL_STATS; 12];
+                for value in &mut values {
+                    *value = read_field(&mut fields).ok_or_else(|| invalid("invalid statistics value"))?;
+                }
+                statistics.insert((channel, index), (total, good, values));
+            } else if key == "U" {
+                upscale = read_field(&mut fields).ok_or_else(|| invalid("invalid stacking scale"))?;
+            } else if let [b'R', channel] = key.as_bytes() {
+                let channel = match channel {
+                    b'0'..=b'9' => channel - b'0',
+                    b'*' => 10,
+                    _ => continue,
+                };
+                let values = fields.map(str::parse::<f64>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| invalid("invalid registration value"))?;
+                // regdata's shifts and shape metrics are floats; quality is a
+                // double. Preserve that rounding while upgrading old layouts.
+                let f = |value: f64| f64::from(value as f32);
+                let row = match (self.version.unwrap_or(-1), values.as_slice()) {
+                    (..=0, [x, y, quality]) => [f(*x), f(*y), 0.0, 0.0, 0.0, f(*quality)],
+                    (..=0, [x, y, _, _, _, fwhm, quality, ..]) =>
+                        [f(*x), f(*y), f(*fwhm), 0.0, 0.0, *quality],
+                    (2, [x, y, fwhm, roundness, quality, ..]) =>
+                        [f(*x), f(*y), f(*fwhm), 0.0, f(*roundness), *quality],
+                    (1 | 3.., [x, y, fwhm, weighted, roundness, quality, ..]) =>
+                        [f(*x), f(*y), f(*fwhm), f(*weighted), f(*roundness), *quality],
+                    _ => return Err(invalid("invalid registration layout")),
+                };
+                let rows = registration.entry(channel).or_default();
+                if rows.len() >= self.frames.len() {
+                    return Err(invalid("too many registration rows"));
+                }
+                rows.push(row);
+            }
+        }
+        writer.write_all(SEQ_HEADER.as_bytes())?;
+        writeln!(writer, "S '{}' {} {} {} {} {} {CURRENT_VERSION}",
+            self.name, self.start, self.frames.len(), self.included_count(),
+            self.width, self.reference.map_or(-1, |index| index as i32))?;
+        match self.kind {
+            Kind::Regular => {}
+            Kind::Ser => writeln!(writer, "TS")?,
+            Kind::Film => writeln!(writer, "TA")?,
+            Kind::FitsSequence => writeln!(writer, "TF")?,
+        }
+        if upscale != 1.0 {
+            writeln!(writer, "U {}", seq_stat_number(upscale))?;
+        }
+        let layers = self.layers.unwrap_or(-1);
+        writeln!(writer, "L {layers}")?;
+        for frame in &self.frames {
+            writeln!(writer, "I {} {}", frame.number, u8::from(frame.included))?;
+        }
+        let channels = (0..layers.max(0) as u8)
+            .map(|channel| if cfa { 10 } else { channel })
+            .chain((0..if cfa { 3 } else { 1 }).map(|channel| if cfa { channel } else { 10 }));
+        for channel in channels {
+            let tag = if channel == 10 { '*' } else { char::from(b'0' + channel) };
+            if let Some(rows) = registration.get(&channel) {
+                for index in 0..self.frames.len() {
+                    let [x, y, fwhm, weighted, roundness, quality] =
+                        rows.get(index).copied().unwrap_or([0.0; 6]);
+                    writeln!(writer, "R{tag} {x:.6} {y:.6} {} {} {} {}",
+                        seq_stat_number(fwhm), seq_stat_number(weighted),
+                        seq_stat_number(roundness), seq_stat_number(quality))?;
+                }
+            }
+            for (&(_, index), &(total, good, values)) in
+                statistics.range((channel, 0)..=(channel, self.frames.len().saturating_sub(1)))
+            {
+                write!(writer, "M{tag}-{index} {total} {good}")?;
+                for value in values {
+                    write!(writer, " {}", seq_statistics_number(value))?;
+                }
+                writeln!(writer)?;
             }
         }
         Ok(())
@@ -1034,6 +1357,189 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statistics_cache_roundtrips_signed_nonfinite_native_values() {
+        let row = "M0-0 10 9 nan -nan -nan inf -inf nan inf -inf -inf inf 1 nan";
+        let mut seq = Sequence::parse(&format!(
+            "S 'float_' 0 1 1 0 -1 3\nL 1\nI 0 1\n{row}\n"
+        )).unwrap();
+        let stat = seq.cached_statistics(false, 0, 0, true).unwrap();
+        assert!(stat.mean.is_nan());
+        assert!(!stat.mean.is_sign_negative());
+        assert!(stat.median.is_nan() && stat.median.is_sign_negative());
+        assert!(stat.sigma.is_nan() && stat.sigma.is_sign_negative());
+        assert_eq!(stat.avg_dev, f64::INFINITY);
+        assert_eq!(stat.mad, f64::NEG_INFINITY);
+        seq.update_statistics(false, 0, 0, &stat);
+        let mut preserving = Vec::new();
+        seq.write(&mut preserving).unwrap();
+        assert!(String::from_utf8(preserving).unwrap().lines().any(|line| line == row));
+        let mut canonical = Vec::new();
+        seq.write_statistics(&mut canonical, false).unwrap();
+        let canonical = String::from_utf8(canonical).unwrap();
+        assert!(canonical.lines().any(|line| line == row));
+        let reread = Sequence::parse(&canonical).unwrap();
+        let cached = reread.cached_statistics(false, 0, 0, true).unwrap();
+        assert!(cached.sigma.is_nan() && cached.sigma.is_sign_negative());
+        assert_eq!(cached.avg_dev, f64::INFINITY);
+        assert_eq!(cached.mad, f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn cfa_statistics_keep_numeric_backups_and_write_active_channel_first() {
+        let mut seq = Sequence::parse(
+            "S 'cfa_' 0 1 1 0 -1 3\nTS\nL 1\nI 0 1\n\
+             R0 1 2 3 4 5 6\nR* 7 8 9 10 11 12\n\
+             M0-0 10 9 1 2 3 4 5 6 17 19 7 8 65535 9\n\
+             M*-0 10 9 11 12 13 14 15 16 27 29 17 18 255 19\n"
+        ).unwrap();
+        let active = seq.cached_statistics(true, 0, 0, false).unwrap();
+        assert_eq!(active.mean, 11.0);
+        assert_eq!(seq.cached_statistics(false, 0, 0, false).unwrap().mean, 1.0);
+        seq.invalidate_statistics(true, 0, 0);
+        assert!(seq.cached_statistics(true, 0, 0, false).is_none());
+        assert_eq!(seq.cached_statistics(false, 0, 0, false).unwrap().mean, 1.0);
+        seq.update_statistics(true, 0, 0, &active);
+        let mut output = Vec::new();
+        seq.write_statistics(&mut output, true).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), format!(
+            "{SEQ_HEADER}S 'cfa_' 0 1 1 0 -1 3\nTS\nL 1\nI 0 1\n\
+             R* 7.000000 8.000000 9 10 11 12\n\
+             M*-0 10 9 11 12 13 14 15 16 -999999 -999999 17 18 255 19\n\
+             R0 1.000000 2.000000 3 4 5 6\n\
+             M0-0 10 9 1 2 3 4 5 6 17 19 7 8 65535 9\n"
+        ));
+    }
+
+    #[test]
+    fn statistics_writer_upgrades_legacy_descriptors_to_native_layout() {
+        for (version, registration, expected_registration) in [
+            ("", "1 2 0.5", "1.000000 2.000000 0 0 0 0.5"),
+            ("", "1 2 3 4 5 6 0.5", "1.000000 2.000000 6 0 0 0.5"),
+            (" 1", "1 2 3 4 5 0.5", "1.000000 2.000000 3 4 5 0.5"),
+            (" 2", "1 2 3 4 0.5", "1.000000 2.000000 3 0 4 0.5"),
+            (" 3", "1 2 3 4 5 0.5", "1.000000 2.000000 3 4 5 0.5"),
+        ] {
+            let original = format!(
+                "# original comment\nS 'old_' 1 1 1 1 -1{version}\nL 1\n\
+                 I 1 1 10 11 12 13 14 15 16 17 18 19\nR0 {registration}\n"
+            );
+            let seq = Sequence::parse(&original).unwrap();
+            let mut output = Vec::new();
+            seq.write_statistics(&mut output, false).unwrap();
+            assert_eq!(String::from_utf8(output).unwrap(), format!(
+                "{SEQ_HEADER}S 'old_' 1 1 1 1 -1 3\nL 1\nI 1 1\n\
+                 R0 {expected_registration}\n\
+                 M0-0 -1 -1 10 11 12 13 14 15 16 17 18 19 -999999 -999999\n"
+            ));
+            let mut preserving = Vec::new();
+            seq.write(&mut preserving).unwrap();
+            assert_eq!(String::from_utf8(preserving).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn statistics_invalidation_discards_only_the_requested_normal_cache() {
+        let mut seq = Sequence::parse(
+            "S 'light_' 1 1 1 1 -1 3\nL 1\nI 1 1 1 2 3 4 5 6 7 8 9 10\n\
+             R0 1 2 3 4 5 6\n\
+             M0-0 10 9 1 2 3 4 5 6 17 19 7 8 65535 9\n\
+             M1-0 10 9 1 2 3 4 5 6 17 19 7 8 65535 9\n\
+             M*-0 10 9 1 2 3 4 5 6 17 19 7 8 65535 9\n"
+        ).unwrap();
+        let fresh = seq.cached_statistics(false, 0, 0, false).unwrap();
+        seq.invalidate_statistics(false, 0, 0);
+        assert!(seq.cached_statistics(false, 0, 0, false).is_none());
+        assert_eq!(seq.cached_statistics(false, 0, 1, false).unwrap().mean, 1.0);
+        assert!(seq.frames[0].legacy_data.is_empty());
+        seq.update_statistics(false, 0, 0, &fresh);
+        let mut output = Vec::new();
+        seq.write_statistics(&mut output, false).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("R0 1.000000 2.000000 3 4 5 6\n"));
+        assert!(output.contains("M0-0 10 9 1 2 3 4 5 6 -999999 -999999 7 8 65535 9\n"));
+        assert!(output.contains("M*-0 10 9 1 2 3 4 5 6 17 19 7 8 65535 9\n"));
+    }
+
+    #[test]
+    fn statistics_cache_roundtrips_partial_values_and_preserves_normalization() {
+        let text = "S 'light_' 1 1 1 5 -1 2\nL -1\nI 1 1\n\
+            # keep this comment\n\nR0 1 2 3 4 5\n\
+            M0-0 100 90 12.345678 13 2 -999999 -999999 -999999 0.123456789 0.987654321 1 40 255 -999999\n\
+            M1-0 100 90 15 16 3 4 5 6 7 8 2 45 65535 9\n\
+            M*-0 100 90 11 12 3 4 5 6 7 8 2 35 65535 9\n";
+        let mut seq = Sequence::parse(text).unwrap();
+        let mut stat = seq.cached_statistics(false, 0, 0, true).unwrap();
+        assert_eq!(stat.norm_value, 255.0);
+        assert!(stat.float_image);
+        assert_eq!(stat.avg_dev, crate::stats::NULL_STATS);
+        assert_eq!(stat.sqrt_bwmv, crate::stats::NULL_STATS);
+        stat.avg_dev = 1.23456789;
+        stat.sqrt_bwmv = 2.34567891;
+        seq.set_statistics_layers(3).unwrap();
+        seq.update_statistics(false, 0, 0, &stat);
+        seq.update_statistics(false, 0, 0, &stat);
+        let mut output = Vec::new();
+        seq.write(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("L 3\n"));
+        assert!(output.contains("# keep this comment\n\nR0 1 2 3 4 5\n"));
+        assert!(output.contains("0.123456789 0.987654321"));
+        for row in text.lines().filter(|line| line.starts_with("M1-") || line.starts_with("M*-")) {
+            assert!(output.lines().any(|line| line == row));
+        }
+        assert_eq!(output.lines().filter(|line| line.starts_with("M0-0 ")).count(), 1);
+        let reread = Sequence::parse(&output).unwrap();
+        let stat = reread.cached_statistics(false, 0, 0, false).unwrap();
+        assert_eq!(stat.mean, 12.3457);
+        assert_eq!(stat.avg_dev, 1.23457);
+        assert_eq!(stat.sqrt_bwmv, 2.34568);
+        assert_eq!(stat.bgnoise, crate::stats::NULL_STATS);
+        assert!(!stat.float_image);
+        assert!(reread.normalization_cache(false)[0][0].is_none());
+    }
+
+    #[test]
+    fn statistics_updates_use_numeric_frame_order_without_losing_blank_lines() {
+        let mut seq = Sequence::for_fitseq("light_", 12, 1).unwrap();
+        seq.records.push(Record::Other(String::new()));
+        let stat = crate::stats::Stats::default();
+        for index in [10, 2, 11, 1, 0] {
+            seq.update_statistics(false, index, 0, &stat);
+        }
+        seq.update_statistics(false, 2, 0, &stat);
+        let mut output = Vec::new();
+        seq.write(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let keys = output.lines().filter_map(|line| statistics_key(line.split_ascii_whitespace().next()?))
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [(0, 0), (0, 1), (0, 2), (0, 10), (0, 11)]);
+        assert!(output.lines().any(str::is_empty));
+    }
+
+    #[test]
+    fn legacy_statistics_keep_missing_native_fields_and_registration_layout() {
+        let mut seq = Sequence::parse(
+            "S 'old_' 1 1 1 1 -1\nL 1\nI 1 1 10 11 12 13 14 15 16 17 18 19\nR0 1 2 0.5\n",
+        ).unwrap();
+        let stat = seq.cached_statistics(false, 0, 0, false).unwrap();
+        assert_eq!(stat.total, usize::MAX);
+        assert_eq!(stat.ngoodpix, usize::MAX);
+        assert_eq!(stat.mean, 10.0);
+        assert_eq!(stat.sqrt_bwmv, 15.0);
+        assert_eq!(stat.norm_value, crate::stats::NULL_STATS);
+        assert_eq!(stat.bgnoise, crate::stats::NULL_STATS);
+        seq.update_statistics(false, 0, 0, &stat);
+        let mut output = Vec::new();
+        seq.write(&mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("S 'old_' 1 1 1 1 -1\n"));
+        assert!(output.contains("R0 1 2 0.5\n"));
+        assert!(output.contains("M0-0 -1 -1 10 11 12 13 14 15 16 17 18 19 -999999 -999999\n"));
+        let reread = Sequence::parse(&output).unwrap();
+        assert_eq!(reread.cached_statistics(false, 0, 0, false).unwrap().total, usize::MAX);
+    }
 
     #[test]
     fn index_and_basename_follows_the_upstream_rules() {

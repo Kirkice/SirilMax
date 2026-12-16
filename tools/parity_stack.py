@@ -12,6 +12,8 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import parity_fixtures as extra
@@ -722,6 +724,9 @@ def ddp_core_comparison(old, new, candidate, reference, prefix, adapter, cases):
     native = json.loads(observed.stdout)
     if native.get("error") or native["exit_code"]:
         raise RuntimeError("Native GUI oracle failed: " + str(native))
+    rejected = [command for command in native["commands"] if command["status"] != "success"]
+    if rejected:
+        raise RuntimeError("Native GUI rejected commands: " + str(rejected))
     candidate_run = subprocess.run([str(adapter), str(new), str(new / "stack.ssf")],
         cwd=new, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if candidate_run.returncode:
@@ -748,7 +753,534 @@ def linear_rgb_check(old, new, name):
             "shadow_comparisons": shadows}
 
 
+def project_seqstat(data, sidecar):
+    """Compare safe sparse output to independent dense native rows, not native UB."""
+    lines = data.decode('ascii').splitlines()
+    if not sidecar:
+        return ('\n'.join(lines[:1] + [line for line in lines[1:]
+                         if int(line.split('\t', 1)[0]) in (1, 3)]) + '\n').encode('ascii')
+    projected = []
+    start = None
+    for line in lines:
+        if line.startswith("S "):
+            parts = line.split()
+            start = int(parts[2])
+            parts[4] = '2'
+            line = ' '.join(parts)
+        elif line.startswith("I "):
+            parts = line.split()
+            if int(parts[1]) == start + 1:
+                parts[2] = '0'
+            line = ' '.join(parts)
+        elif re.match(r'^M[0-2]-1 ', line):
+            continue
+        projected.append(line)
+    return ('\n'.join(projected) + '\n').encode('ascii')
+
+
+def seqstat_comparison(old, new, candidate, reference, prefix, selection, cases):
+    actual_run = run(candidate, new, cases, shipped=True)
+    if not reference:
+        return {name: {'candidate_exit_code': actual_run['exit_code'],
+                       'exists': (new / name).is_file()} for name in cases}
+    native_run = run(reference, old, cases, reference=True, prefix=prefix, shipped=True)
+    expected_exit = 1 if selection in ('none', 'null', 'output') else 0
+    exits = native_run['exit_code'] == actual_run['exit_code'] == expected_exit
+    results = {}
+    products = extra.SEQSTAT_PRODUCTS if selection == 'sparse' else cases
+    for name in products:
+        result = {'pass': exits, 'reference_exit_code': native_run['exit_code'],
+                  'candidate_exit_code': actual_run['exit_code']}
+        if name != 'status':
+            expected = (old / name).read_bytes()
+            actual = (new / name).read_bytes()
+            if selection == 'sparse':
+                expected = project_seqstat(expected, name.endswith('.seq'))
+            result['pass'] &= expected == actual
+            result.update(reference_bytes=len(expected), candidate_bytes=len(actual))
+            if expected != actual:
+                result.update(reference_text=expected.decode('ascii'),
+                              candidate_text=actual.decode('ascii'))
+        else:
+            diagnostic = {'none': 'No image selected for processing, aborting',
+                          'null': 'Error: statistics computation failed.',
+                          'output': 'Finalizing sequence processing failed.'}[selection]
+            result['pass'] &= all(diagnostic in invocation['stdout'] + invocation['stderr']
+                                  for invocation in (native_run, actual_run))
+        if not exits:
+            result.update(reference_log=native_run['stdout'] + native_run['stderr'],
+                          candidate_log=actual_run['stdout'] + actual_run['stderr'])
+        results[name] = result
+    if selection == 'sparse':
+        return {'sparse-projection': {
+            'pass': False, 'reference_exit_code': native_run['exit_code'],
+            'candidate_exit_code': actual_run['exit_code'],
+            'seqstat_sparse_check': {
+                'pass': all(result['pass'] for result in results.values()),
+                'artifacts': {name: result['pass'] for name, result in results.items()},
+                'reference_execution': 'dense-independent-frame-projection',
+                'native_sparse_executed': False, 'selected_indices': [0, 2],
+                'image_numbers': [1, 3], 'source_defect': 'statistics.c:682,703'},
+            'artifact_comparisons': results}}
+    return results
+
+
+def background_clock_bracket(invocation):
+    start = None
+    for epoch, command in re.findall(r'^(\d+): running command (\w+)$', invocation['stdout'], re.M):
+        if command == 'seqsubsky':
+            start = int(epoch)
+        elif command == 'requires' and start is not None:
+            return [start, int(epoch)]
+    return None
+
+
+def background_comparison(old, new, candidate, reference, prefix, fixture_args):
+    bitpix, rgb, container, degree, variant, _ = fixture_args
+    sequence = container != 'single'
+    output_prefix = 'custom_' if variant == 'prefix' else 'bkg_'
+    source_names = [p.name for p in new.iterdir() if p.suffix in ('.fit', '.ser', '.seq')]
+    unchanged = {name: hashlib.sha256((new / name).read_bytes()).hexdigest() for name in source_names}
+    unsafe = variant.startswith('small-')
+    if unsafe:
+        actual = run(candidate, new, [], shipped=True)
+        same = all(hashlib.sha256((new / name).read_bytes()).hexdigest() == value for name, value in unchanged.items())
+        outputs = [p.name for p in new.iterdir() if p.name in ('corrected.fit', 'preserved.fit') or p.name.startswith(output_prefix)]
+        check = {'candidate_exit_code': actual['exit_code'],
+                 'native_unsafe_executed': False, 'source_defect': 'background_extraction.c:432-440',
+                 'diagnostic': 'background extraction requires width >= 20 and height >= 12' in actual['stdout'] + actual['stderr'],
+                 'inputs_unchanged': same, 'outputs': outputs,
+                 'dimensions': [16, 80] if variant == 'small-width' else [96, 8]}
+        return {'dimensions': {'pass': False, 'background_dimensions_check': check}}
+    if not reference:
+        actual = run(candidate, new, [], shipped=True)
+        return {'background': {'candidate_exit_code': actual['exit_code']}}
+    expected_exit = int(variant in ('degree-error', 'empty-prefix', 'none', 'no-image')
+                        or (variant == 'null' and container == 'ser'))
+    synchronize = sequence and not expected_exit and variant != 'null'
+    attempts = []
+    for attempt in range(3 if synchronize else 1):
+        if synchronize:
+            # Bound actual time(NULL) seeds using both unchanged CLI epoch logs.
+            time.sleep(1.08 - time.time() % 1.0)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            native_future = pool.submit(run, reference, old, [], True, prefix, shipped=True)
+            actual_future = pool.submit(run, candidate, new, [], shipped=True)
+            native, actual = native_future.result(), actual_future.result()
+        bounds = [background_clock_bracket(invocation) for invocation in (native, actual)]
+        attempts.append(bounds)
+        aligned = (not synchronize or (bounds[0] is not None and bounds[1] is not None
+                   and bounds[0][0] == bounds[0][1] == bounds[1][0] == bounds[1][1]))
+        if aligned or native['exit_code'] or actual['exit_code']:
+            break
+        if attempt < 2:
+            # Retry only a rejected clock bracket, never a pixel mismatch.
+            for folder in (old, new):
+                for path in folder.iterdir():
+                    if path.name in ('corrected.fit', 'preserved.fit') or path.name.startswith(output_prefix):
+                        path.unlink()
+    result = {'pass': aligned and native['exit_code'] == actual['exit_code'] == expected_exit,
+              'reference_exit_code': native['exit_code'], 'candidate_exit_code': actual['exit_code'],
+              'clock_brackets': attempts, 'clock_aligned': aligned}
+    diagnostics = {'degree-error': 'Polynomial degree order must be within the [1, 4] range.',
+                   'empty-prefix': 'Missing argument to -prefix=, aborting.',
+                   'none': 'No image selected for processing, aborting',
+                   'no-image': "Error in line 3: 'subsky'."}
+    if variant in diagnostics:
+        result['diagnostic'] = all(diagnostics[variant] in invocation['stdout'] + invocation['stderr']
+                                   for invocation in (native, actual))
+        result['pass'] &= result['diagnostic']
+    if variant in ('null', 'partial') and sequence and container != 'ser':
+        result['partial_success'] = all('Sequence processing partially succeeded' in invocation['stdout']
+                                        for invocation in (native, actual))
+        result['pass'] &= result['partial_success']
+    files = [[p.name for p in folder.iterdir() if p.name in ('corrected.fit', 'preserved.fit')
+              or p.name.startswith(output_prefix)] for folder in (old, new)]
+    result['reference_files'], result['candidate_files'] = map(sorted, files)
+    result['pass'] &= sorted(files[0]) == sorted(files[1])
+    result['inputs_unchanged'] = all(hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
+                                   for folder in (old, new) for name, digest in unchanged.items())
+    result['pass'] &= result['inputs_unchanged']
+    products = {}
+    for name in sorted(set(files[0]) & set(files[1])):
+        left, right = old / name, new / name
+        if name.endswith('.ser'):
+            a, header = read_ser_frames(left)
+            b, other_header = read_ser_frames(right)
+            product = {'pass': header == other_header and len(a) == len(b),
+                       'header_match': header == other_header,
+                       'reference_frames': len(a), 'candidate_frames': len(b)}
+            product['frames'] = [compare(x, y) for x, y in zip(a, b)]
+            product['pass'] &= all(frame['pass'] for frame in product['frames'])
+        elif container == 'fitseq' and name.startswith(output_prefix):
+            if left.read_bytes() == b'END' + b' ' * (BLOCK - 3):
+                product = {'pass': left.read_bytes() == right.read_bytes(), 'empty_native_end_block': True}
+            else:
+                a, b = read_fitseq(left), read_fitseq(right)
+                product = {'pass': len(a) == len(b), 'reference_frames': len(a), 'candidate_frames': len(b),
+                           'frames': [compare(x, y) for x, y in zip(a, b)]}
+                product['pass'] &= all(frame['pass'] for frame in product['frames'])
+        else:
+            product = compare(read_fit(left), read_fit(right))
+        products[name] = product
+        result['pass'] &= product['pass']
+    result['products'] = products
+    if not result['pass']:
+        result.update(reference_log=native['stdout'] + native['stderr'],
+                      candidate_log=actual['stdout'] + actual['stderr'])
+    return {'background': result}
+
+
+SEQCROP_OBSERVING_KEYS = frozenset((
+    'OBJECT', 'OBJNAME', 'EXPTIME', 'EXPOSURE', 'DATE-OBS', 'DATE-END', 'EXPSTART', 'EXPEND',
+    'INSTRUME', 'TELESCOP', 'OBSERVER', 'FILTER', 'XPIXSZ', 'YPIXSZ', 'XBINNING', 'YBINNING',
+    'FOCALLEN', 'APERTURE', 'ISOSPEED', 'CCD-TEMP', 'SET-TEMP', 'GAIN', 'OFFSET', 'CVF',
+    'MIPS-LO', 'MIPS-HI', 'MIPS-FLO', 'MIPS-FHI', 'DATAMIN', 'DATAMAX',
+    'BAYERPAT', 'XBAYROFF', 'YBAYROFF', 'ROWORDER', 'PROGRAM'))
+SEQCROP_WCS_KEY = re.compile(
+    r'^(?:WCSAXES|WCSNAME|CTYPE\d|CUNIT\d|CRPIX\d|CRVAL\d|CDELT\d|CROTA\d|'
+    r'(?:PC|CD)\d_\d|(?:PV|PS)\d_\d+|EQUINOX|EPOCH|RADESYS|RADECSYS|'
+    r'LONPOLE|LATPOLE|OBJCTRA|OBJCTDEC|RA|DEC|PLTSOLVD|'
+    r'(?:A|B|AP|BP)_(?:ORDER|DMAX|\d+_\d+))$')
+
+
+def seqcrop_metadata_equal(key, left, right):
+    if left == right:
+        return True
+    if left is None or right is None or key == 'PROGRAM':
+        return False
+    try:
+        a, b = float(left.replace('D', 'E')), float(right.replace('D', 'E'))
+        tolerance = 1e-7 if key in ('MIPS-FLO', 'MIPS-FHI') else 1e-10
+        return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= tolerance
+    except ValueError:
+        if key in ('DATE-OBS', 'DATE-END'):
+            try:
+                return datetime.datetime.fromisoformat(left) == datetime.datetime.fromisoformat(right)
+            except ValueError:
+                pass
+    return False
+
+
+def seqcrop_header_differences(left, right, excluded=()):
+    return {key: [left.get(key), right.get(key)]
+            for key in sorted(left.keys() | right.keys()) if key not in excluded
+            and not seqcrop_metadata_equal(key, left.get(key), right.get(key))}
+
+
+def seqcrop_pixels_comparison(reference, candidate):
+    return compare((reference[0], {}, reference[2]), (candidate[0], {}, candidate[2]))
+
+
+def seqcrop_current_state(before_reference, before_candidate, reference, candidate):
+    """Separate pre-existing SAVE serialization from seqcrop's current-image state."""
+    baseline_differences = seqcrop_header_differences(before_reference[1], before_candidate[1])
+    baseline = seqcrop_pixels_comparison(before_reference, before_candidate)
+    baseline.update(reference_metadata=before_reference[1], candidate_metadata=before_candidate[1])
+    states = {}
+    for side, before, after in (('reference', before_reference, reference),
+                                ('candidate', before_candidate, candidate)):
+        state = seqcrop_pixels_comparison(before, after)
+        state['pixels_unchanged'] = before[0] == after[0] and before[2] == after[2]
+        state['metadata_differences'] = seqcrop_header_differences(before[1], after[1], ('DATE',))
+        # Native save generates DATE from fits_get_system_time(), not image state
+        # (image_format_fits.c:1117-1120). Retain its values, never assert clock equality.
+        state['serialization_clock_metadata'] = {'DATE': [before[1].get('DATE'), after[1].get('DATE')]}
+        state['pass'] &= state['pixels_unchanged'] and not state['metadata_differences']
+        states[side] = state
+    cross = seqcrop_pixels_comparison(reference, candidate)
+    excluded = set(baseline_differences) | {'DATE'}
+    cross['metadata_differences'] = seqcrop_header_differences(reference[1], candidate[1], excluded)
+    cross['preexisting_save_metadata_keys'] = sorted(baseline_differences)
+    cross['reference_metadata'], cross['candidate_metadata'] = reference[1], candidate[1]
+    cross['pass'] &= not cross['metadata_differences']
+    states['pass'] = all(state['pass'] for state in states.values())
+    return baseline, cross, states, baseline_differences
+
+
+def seqcrop_image_comparison(reference, candidate, source_header):
+    """All planes, and the union of celestial/observational cards, not five generic keys."""
+    result = compare(reference, candidate)
+    left, right = reference[1], candidate[1]
+    differences = result.setdefault('metadata_differences', {})
+    keys = sorted(key for key in left.keys() | right.keys() | source_header.keys()
+                  if key in SEQCROP_OBSERVING_KEYS or SEQCROP_WCS_KEY.fullmatch(key))
+    for key in keys:
+        a, b = left.get(key), right.get(key)
+        equal = (a == 'Siril v0.99.11' and b == 'Siril Max'
+                 if key == 'PROGRAM' and (left or right) else seqcrop_metadata_equal(key, a, b))
+        if not equal:
+            differences[key] = [a, b]
+    result.update(metadata_keys=keys, metadata_absolute_tolerance=1e-10,
+                  reference_metadata={key: left.get(key) for key in keys},
+                  candidate_metadata={key: right.get(key) for key in keys})
+    result['cutoff_float_absolute_tolerance'] = 1e-7
+    if left or right:
+        result['producer_identity'] = {
+            'reference_expected': 'Siril v0.99.11', 'candidate_expected': 'Siril Max',
+            'reference_match': left.get('PROGRAM') == 'Siril v0.99.11',
+            'candidate_match': right.get('PROGRAM') == 'Siril Max'}
+    result['pass'] &= not differences
+    return result
+
+
+def seqcrop_product_comparison(left, right, container, source_header):
+    if left.suffix == '.seq':
+        # Discovery, not crop itself, creates these sidecars. Check every record,
+        # including the container tag, dimensions/layers and included image IDs.
+        a, b = ([line.split() for line in path.read_text(encoding='ascii').splitlines()
+                 if line.strip() and not line.lstrip().startswith('#')] for path in (left, right))
+        return {'pass': a == b, 'reference_records': a, 'candidate_records': b}
+    if left.suffix == '.ser':
+        a, header = read_ser_frames(left)
+        b, other_header = read_ser_frames(right)
+        header_match = header == other_header
+    elif container == 'fitseq' and left.name not in ('current_before.fit', 'preserved.fit', 'single.fit', 'downstream.fit'):
+        a, b = read_fitseq(left), read_fitseq(right)
+        header_match = True
+    else:
+        a, b = [read_fit(left)], [read_fit(right)]
+        header_match = True
+    frames = [seqcrop_image_comparison(x, y, source_header) for x, y in zip(a, b)]
+    return {'pass': header_match and len(a) == len(b) and bool(a)
+            and all(frame['pass'] for frame in frames),
+            'header_match': header_match, 'reference_frames': len(a), 'candidate_frames': len(b),
+            'frames': frames}
+
+
+def seqcrop_output_names(container, variant):
+    if variant in extra.SEQCROP_ERRORS or variant in extra.SEQCROP_BOUNDS:
+        return []
+    prefix = 'custom_' if variant == 'prefix' else 'cropped_'
+    prefixes = [prefix] + (['chain_cropped_', 'mtf_chain_cropped_'] if variant == 'chain' else [])
+    indices = (1, 2, 3) if variant == 'all' else (1, 3)
+    names = ['current_before.fit', 'preserved.fit', 'single.fit']
+    for output in prefixes:
+        if container == 'regular':
+            names += [f'{output}light_{index:05}.fit' for index in indices]
+        else:
+            names += [f'{output}light_.' + ('ser' if container == 'ser' else 'fit')]
+        if variant == 'chain':
+            names += [output + 'light_.seq']
+    if variant == 'chain':
+        names += ['downstream.fit']
+    return sorted(names)
+
+
+def seqcrop_comparison(old, new, candidate, reference, prefix, fixture_args):
+    _, _, container, variant, _ = fixture_args
+    source_names = [p.name for p in new.iterdir()
+                    if p.suffix in ('.fit', '.fits', '.ser', '.seq') and not p.name.startswith('cropped_')]
+    snapshots = {folder: {name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+                          for name in source_names} for folder in (old, new)}
+    def unchanged(folder):
+        return all((folder / name).is_file()
+                   and hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
+                   for name, digest in snapshots[folder].items())
+    def outputs(folder):
+        return sorted(p.name for p in folder.iterdir()
+                      if p.suffix in ('.fit', '.fits', '.ser', '.seq') and p.name not in source_names)
+    sparse_cd = variant == 'wcs-sparse-cd'
+    if sparse_cd:
+        inputs = {folder: (read_fitseq(folder / 'light_.fit') if container == 'fitseq' else
+                           [read_fit(folder / f'light_{index:05}.fit') for index in (1, 2, 3)])
+                  for folder in (old, new)}
+        candidate_headers = [image[1] for image in inputs[new]]
+        shadow_headers = [image[1] for image in inputs[old]]
+        missing_terms = ['CD1_2', 'CD2_1']
+        explicit_zeros = (len(shadow_headers) == 3 and all(
+            all(key in header and float(header[key]) == 0 for key in missing_terms)
+            and all(key in header for key in ('CD1_1', 'CD2_2')) for header in shadow_headers))
+        if not explicit_zeros:
+            raise ValueError('Refusing native sparse-CD execution: the reference must explicitly supply both zero off-diagonal terms')
+        sparse_inputs = (len(candidate_headers) == 3 and all(
+            all(key not in header for key in missing_terms)
+            and all(key in header for key in ('CD1_1', 'CD2_2')) for header in candidate_headers))
+        input_pixels_match = len(inputs[old]) == len(inputs[new]) == 3 and all(
+            a[0] == b[0] and a[2] == b[2] for a, b in zip(inputs[old], inputs[new]))
+        input_headers_match = all(
+            {key: value for key, value in shadow.items() if key not in missing_terms} == raw
+            for shadow, raw in zip(shadow_headers, candidate_headers))
+    actual = run(candidate, new, [], shipped=True)
+    if variant in extra.SEQCROP_BOUNDS:
+        tokens = extra.SEQCROP_BOUNDS[variant]
+        raw = [int(token) % 2**64 if int(token) < 0 else min(int(token), 2**64 - 1)
+               for token in tokens]
+        normalized = [((value + 2**31) % 2**32) - 2**31 for value in raw[:2]] + raw[2:]
+        x, y, width, height = normalized
+        check = {'candidate_exit_code': actual['exit_code'],
+                 'unsafe_native_executed': False,
+                 'source_defect': 'command.c:1334-1356; geometry.c:395-407',
+                 'diagnostic': 'Crop: selection is outside the image bounds' in actual['stdout'] + actual['stderr'],
+                 'inputs_unchanged': unchanged(new), 'outputs': outputs(new),
+                 'dimensions': [17, 19], 'arguments': list(tokens), 'raw_u64': raw,
+                 'normalized_region': normalized,
+                 'normalized_out_of_bounds': x < 0 or y < 0 or x + width > 17 or y + height > 19}
+        return {'bounds': {'pass': False, 'seqcrop_bounds_check': check}}
+    if not reference:
+        return {'sparse-cd' if sparse_cd else 'seqcrop': {'candidate_exit_code': actual['exit_code'],
+                            'candidate_files': outputs(new), 'inputs_unchanged': unchanged(new)}}
+    native = run(reference, old, [], reference=True, prefix=prefix, shipped=True)
+    expected_exit = int(variant in extra.SEQCROP_ERRORS)
+    expected_files = seqcrop_output_names(container, variant)
+    result = {'pass': native['exit_code'] == actual['exit_code'] == expected_exit,
+              'reference_exit_code': native['exit_code'], 'candidate_exit_code': actual['exit_code'],
+              'reference_files': outputs(old), 'candidate_files': outputs(new),
+              'expected_files': expected_files, 'inputs_unchanged': unchanged(old) and unchanged(new)}
+    result['pass'] &= result['reference_files'] == result['candidate_files'] == expected_files
+    result['pass'] &= result['inputs_unchanged']
+    if variant in extra.SEQCROP_ERRORS:
+        diagnostic = extra.SEQCROP_ERRORS[variant][1]
+        result['diagnostic'] = all(diagnostic in invocation['stdout'] + invocation['stderr']
+                                   for invocation in (native, actual))
+        result['pass'] &= result['diagnostic']
+        forbidden = {'sequence-before-size': 'width and height must be greater than 0',
+                     'size-before-prefix': 'Missing argument to -prefix='}.get(variant)
+        if forbidden:
+            result['validation_order'] = all(forbidden not in invocation['stdout'] + invocation['stderr']
+                                             for invocation in (native, actual))
+            result['pass'] &= result['validation_order']
+    source = read_fit(new / 'source.fit')
+    result['source_metadata'] = source[1]
+    products = {}
+    for name in sorted(set(result['reference_files']) & set(result['candidate_files'])):
+        if name in ('current_before.fit', 'preserved.fit'):
+            continue
+        products[name] = seqcrop_product_comparison(old / name, new / name, container, source[1])
+        result['pass'] &= products[name]['pass']
+    result['products'] = products
+    if all(name in result['reference_files'] and name in result['candidate_files']
+           for name in ('current_before.fit', 'preserved.fit')):
+        before_native, before_actual = (read_fit(folder / 'current_before.fit') for folder in (old, new))
+        preserved_native, preserved_actual = (read_fit(folder / 'preserved.fit') for folder in (old, new))
+        before, after, states, baseline_differences = seqcrop_current_state(
+            before_native, before_actual, preserved_native, preserved_actual)
+        products.update({'current_before.fit': before, 'preserved.fit': after})
+        result['preexisting_save_metadata_differences'] = baseline_differences
+        result['current_image_preservation'] = states
+        result['current_image_pixels_preserved'] = all(states[side]['pixels_unchanged']
+                                                       for side in ('reference', 'candidate'))
+        result['current_image_metadata_preserved'] = all(not states[side]['metadata_differences']
+                                                         for side in ('reference', 'candidate'))
+        result['pass'] &= before['pass'] and after['pass'] and states['pass']
+    if not result['pass']:
+        result.update(reference_log=native['stdout'] + native['stderr'],
+                      candidate_log=actual['stdout'] + actual['stderr'])
+    if sparse_cd:
+        cropped = [product for name, product in products.items()
+                   if name.startswith('cropped_') and name.endswith('.fit')]
+        frame_count = sum(product['candidate_frames'] for product in cropped)
+        all_frames_match = frame_count == 2 and all(
+            frame['pass'] for product in cropped for frame in product['frames'])
+        check = {
+            'pass': bool(result['pass'] and sparse_inputs and explicit_zeros
+                         and input_pixels_match and input_headers_match and all_frames_match),
+            'candidate_exit_code': actual['exit_code'], 'reference_exit_code': native['exit_code'],
+            'native_sparse_executed': False, 'reference_explicit_zeros': explicit_zeros,
+            'source_defect': 'image_format_fits.c:402-419', 'container': container,
+            'missing_cd_terms': missing_terms, 'candidate_source_headers': candidate_headers,
+            'reference_shadow_headers': shadow_headers, 'candidate_sparse_inputs': sparse_inputs,
+            'input_pixels_match': input_pixels_match,
+            'input_headers_match_except_explicit_zeros': input_headers_match,
+            'all_frames_match': all_frames_match, 'cropped_frame_count': frame_count,
+            'current_image_pixels_preserved': result.get('current_image_pixels_preserved', False),
+            'current_image_metadata_preserved': result.get('current_image_metadata_preserved', False),
+            'inputs_unchanged': result['inputs_unchanged']}
+        return {'sparse-cd': {'pass': False, 'seqcrop_sparse_cd_check': check, 'comparison': result}}
+    return {'seqcrop': result}
+
+
 def suites_for(suite):
+    if suite in ('seqcrop', 'all'):
+        for container in ('regular', 'fitseq', 'ser'):
+            for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
+                if (bitpix, rgb, container) not in extra.SEQMTF_UNSUPPORTED:
+                    yield (f"seqcrop-{container}-{bitpix}-{'rgb' if rgb else 'mono'}",
+                           extra.seqcrop_fixture, (bitpix, rgb, container, 'normal', write_fit), ['seqcrop'])
+            for variant in ('all', 'prefix', 'overwrite', 'full', 'one', 'edge', 'chain'):
+                yield (f'seqcrop-{container}-{variant}', extra.seqcrop_fixture,
+                       (16, True, container, variant, write_fit), ['seqcrop'])
+            for bitpix in (8, 16):
+                yield (f'seqcrop-{container}-cfa-{bitpix}', extra.seqcrop_fixture,
+                       (bitpix, False, container, 'cfa', write_fit), ['seqcrop'])
+            for variant in extra.SEQCROP_BOUNDS:
+                yield (f'seqcrop-bounds-{container}-{variant}', extra.seqcrop_fixture,
+                       (16, False, container, variant, write_fit), ['bounds'])
+        for container in ('regular', 'fitseq'):
+            yield (f'seqcrop-sparse-cd-{container}', extra.seqcrop_fixture,
+                   (-32, True, container, 'wcs-sparse-cd', write_fit), ['sparse-cd'])
+            for variant in extra.SEQCROP_WCS:
+                yield (f'seqcrop-wcs-{container}-{variant}', extra.seqcrop_fixture,
+                       (-32, True, container, 'wcs-' + variant, write_fit), ['seqcrop'])
+        for variant in ('numeric-prefix', 'numeric-zero', 'numeric-wrap', 'numeric-negative-wrap', 'numeric-plus'):
+            yield ('seqcrop-' + variant, extra.seqcrop_fixture,
+                   (16, False, 'regular', variant, write_fit), ['seqcrop'])
+        for variant in extra.SEQCROP_ERRORS:
+            yield ('seqcrop-error-' + variant, extra.seqcrop_fixture,
+                   (16, False, 'ser' if variant == 'ser-file-argument' else 'regular', variant, write_fit), ['seqcrop'])
+        for container in ('fitseq', 'ser'):
+            for variant in ('none', 'empty-prefix'):
+                yield (f'seqcrop-error-{container}-{variant}', extra.seqcrop_fixture,
+                       (16, False, container, variant, write_fit), ['seqcrop'])
+    if suite in ("background", "subsky", "seqsubsky", "all"):
+        if suite != 'seqsubsky':
+            for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
+                for degree in (1, 2, 3, 4):
+                    yield (f"background-single-{bitpix}-{'rgb' if rgb else 'mono'}-d{degree}",
+                           extra.background_fixture, (bitpix, rgb, 'single', degree, 'normal', write_fit), ['background'])
+        if suite != 'subsky':
+            for container in ('regular', 'fitseq', 'ser'):
+                for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
+                    if (bitpix, rgb, container) not in extra.SEQMTF_UNSUPPORTED:
+                        yield (f"background-{container}-{bitpix}-{'rgb' if rgb else 'mono'}-d1",
+                               extra.background_fixture, (bitpix, rgb, container, 1, 'normal', write_fit), ['background'])
+            for degree in (2, 3, 4):
+                for bitpix, rgb, container in ((16, True, 'regular'), (-32, True, 'regular'),
+                                               (-32, False, 'fitseq'), (16, True, 'ser')):
+                    yield (f"background-{container}-{bitpix}-{'rgb' if rgb else 'mono'}-d{degree}",
+                           extra.background_fixture, (bitpix, rgb, container, degree, 'normal', write_fit), ['background'])
+        for container in ('single', 'regular'):
+            if (container == 'single' and suite == 'seqsubsky') or (container != 'single' and suite == 'subsky'):
+                continue
+            for degree, variant in ((4, 'rank-deficient'), (0, 'degree-error'), (5, 'degree-error'),
+                                    (1, 'small-width'), (1, 'small-height')):
+                yield (f"background-{container}-{variant}-d{degree}", extra.background_fixture,
+                       (-32, False, container, degree, variant, write_fit),
+                       ['dimensions'] if variant.startswith('small-') else ['background'])
+        if suite != 'subsky':
+            for container in ('regular', 'fitseq', 'ser'):
+                for variant in ('prefix', 'null', 'partial', 'none'):
+                    yield (f"background-{container}-{variant}", extra.background_fixture,
+                           (16, False, container, 1, variant, write_fit), ['background'])
+            yield ('background-empty-prefix', extra.background_fixture,
+                   (16, False, 'regular', 1, 'empty-prefix', write_fit), ['background'])
+        if suite != 'seqsubsky':
+            for degree, variant in ((1, 'null'), (1, 'no-image'), ('4294967297', 'normal'), ('2junk', 'normal')):
+                yield (f"background-single-{variant}-{degree}", extra.background_fixture,
+                       (-32, False, 'single', degree, variant, write_fit), ['background'])
+    if suite in ("seqstat", "all"):
+        for container in ("regular", "fitseq", "ser"):
+            for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
+                if (bitpix, rgb, container) not in extra.SEQMTF_UNSUPPORTED:
+                    yield (f"seqstat-{container}-{bitpix}-{'rgb' if rgb else 'mono'}",
+                           extra.seqstat_fixture, (bitpix, rgb, container, 'all', write_fit),
+                           list(extra.SEQSTAT_PRODUCTS))
+        for container, bitpix, rgb in (("regular", 16, True), ("fitseq", -32, False), ("ser", 16, False)):
+            yield (f"seqstat-sparse-{container}-{bitpix}-{'rgb' if rgb else 'mono'}",
+                   extra.seqstat_fixture, (bitpix, rgb, container, 'sparse', write_fit),
+                   ['sparse-projection'])
+        for bitpix in (8, 16):
+            yield (f"seqstat-cfa-{bitpix}", extra.seqstat_fixture,
+                   (bitpix, False, 'ser', 'cfa', write_fit), list(extra.SEQSTAT_PRODUCTS))
+        for version in (0, 1, 2):
+            yield (f"seqstat-legacy-{version}", extra.seqstat_fixture,
+                   (16, False, 'regular', f'legacy{version}', write_fit), list(extra.SEQSTAT_PRODUCTS))
+        for selection in ('prefix', 'none', 'null', 'output'):
+            labels = (['status', 'light_.seq'] if selection == 'output' else
+                      ['status', 'report.tsv', 'light_.seq'] if selection in ('none', 'null') else
+                      list(extra.SEQSTAT_PRODUCTS))
+            yield (f"seqstat-{selection}", extra.seqstat_fixture,
+                   (16, False, 'regular', selection, write_fit), labels)
     if suite in ("tone", "ddp", "all"):
         for bitpix, rgb in ((8, False), (8, True), (16, False), (16, True), (-32, False), (-32, True)):
             yield (f"ddp-{bitpix}-{'rgb' if rgb else 'mono'}", extra.ddp_fixture,
@@ -1039,8 +1571,12 @@ def output_present(directory, name):
 def read_fit(path, data=None):
     if data is None:
         data = path.read_bytes()
+    return read_fit_hdu(path, data, 0, True)[0]
+
+
+def read_fit_hdu(path, data, position, primary):
     header = {}
-    for offset in range(0, min(len(data), 256 * BLOCK), 80):
+    for offset in range(position, min(len(data), position + 256 * BLOCK), 80):
         card = data[offset:offset + 80].decode("ascii", errors="replace")
         key = card[:8].strip()
         if key == "END":
@@ -1050,15 +1586,49 @@ def read_fit(path, data=None):
             header[key] = card[10:].split("/", 1)[0].strip().strip("'").strip()
     else:
         raise ValueError(f"{path.name}: missing END")
-    if header.get("SIMPLE") != "T":
-        raise ValueError(f"{path.name}: not a primary FITS image")
+    if (primary and header.get("SIMPLE") != "T") or (
+            not primary and header.get("XTENSION") != "IMAGE"):
+        raise ValueError(f"{path.name}: not an image FITS HDU")
     shape = tuple(map(int, (header[f"NAXIS{i + 1}"] for i in range(int(header["NAXIS"])))))
     bitpix = int(header["BITPIX"])
     code = {8: "B", 16: "h", 32: "i", -32: "f", -64: "d"}[bitpix]
     scale, zero = (float(header.get(k, default).replace("D", "E"))
                    for k, default in [("BSCALE", "1"), ("BZERO", "0")])
     pixels = [v * scale + zero for v in struct.unpack_from(f">{math.prod(shape)}{code}", data, start)]
-    return (shape, bitpix), header, pixels
+    end = start + ((math.prod(shape) * abs(bitpix) // 8 + BLOCK - 1) // BLOCK) * BLOCK
+    return ((shape, bitpix), header, pixels), end
+
+
+def read_fitseq(path):
+    data = path.read_bytes()
+    frames, position = [], 0
+    while position < len(data):
+        image, position = read_fit_hdu(path, data, position, not frames)
+        frames.append(image)
+    return frames
+
+
+def read_ser_frames(path):
+    data = path.read_bytes()
+    if data[:14] != b'LUCAM-RECORDER':
+        raise ValueError('invalid SER signature')
+    luid, color, endian, width, height, bits, count = struct.unpack_from('<7I', data, 14)
+    channels = 3 if color in (100, 101) else 1
+    samples = width * height * channels
+    code = 'B' if bits <= 8 else 'H'
+    frames = []
+    for frame in range(count):
+        raw = struct.unpack_from(('>' if endian else '<') + str(samples) + code,
+                                 data, 178 + frame * samples * (1 if bits <= 8 else 2))
+        pixels = [0] * samples
+        for y in range(height):
+            for x in range(width):
+                for channel in range(channels):
+                    src = 2 - channel if color == 101 else channel
+                    pixels[channel * width * height + (height - y - 1) * width + x] = raw[(y * width + x) * channels + src]
+        shape = (width, height, channels) if channels > 1 else (width, height)
+        frames.append(((shape, bits), {}, pixels))
+    return frames, (luid, color, endian, width, height, bits, count, data[42:178])
 
 
 def compare(reference, candidate):
@@ -1594,7 +2164,7 @@ def camera_codec_digest(candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
-    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "cfa", "wavelet", "satu", "gauss", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "cosmetic", "sequence", "advanced", "rl", "clahe", "rgradient", "fft", "tone", "ddp", "linear_match", "seqmtf", "camera", "shipped", "all"), default="stack")
+    parser.add_argument("--suite", choices=("cli", "stack", "calibration", "demosaic", "stats", "seqstat", "seqcrop", "background", "subsky", "seqsubsky", "cfa", "wavelet", "satu", "gauss", "dark", "geometry", "pixel", "denoise", "registration", "formats", "save", "seqcfa", "cosmetic", "sequence", "advanced", "rl", "clahe", "rgradient", "fft", "tone", "ddp", "linear_match", "seqmtf", "camera", "shipped", "all"), default="stack")
     parser.add_argument("--upstream", type=Path, help="pinned Git checkout for unmodified shipped scripts")
     parser.add_argument("--camera-fixtures", type=Path, help="directory with hash-pinned RAW/HEIF camera fixtures")
     parser.add_argument("--group", action="append", help="run only the named group(s) in the selected suite")
@@ -1679,6 +2249,28 @@ def main():
             keep_failure = label.startswith(("format-", "camera-"))
             try:
                 generate(new, *fixture_args)
+                if generate is extra.seqcrop_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    reference_args = ((*fixture_args[:3], 'wcs-sparse-cd-shadow', fixture_args[4])
+                                      if fixture_args[3] == 'wcs-sparse-cd' else fixture_args)
+                    generate(old, *reference_args)
+                    group.update(seqcrop_comparison(old, new, candidate, reference, prefix, fixture_args))
+                    continue
+                if generate is extra.background_fixture:
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    generate(old, *fixture_args)
+                    group.update(background_comparison(old, new, candidate, reference, prefix, fixture_args))
+                    continue
+                if generate is extra.seqstat_fixture:
+                    selection = fixture_args[3]
+                    old = Path(tmp) / (label + "-reference")
+                    old.mkdir()
+                    reference_args = (*fixture_args[:3], 'all', fixture_args[4]) if selection == 'sparse' else fixture_args
+                    generate(old, *reference_args)
+                    group.update(seqstat_comparison(old, new, candidate, reference, prefix, selection, cases))
+                    continue
                 if generate is extra.ddp_fixture:
                     old = Path(tmp) / (label + "-reference")
                     old.mkdir()

@@ -679,6 +679,7 @@ impl Session {
                     log(Message::Log(message));
                     return Err(invalid(message));
                 }
+                image.clear_display_cutoffs();
                 self.selection = None;
             }
             ("boxselect", args) => {
@@ -802,6 +803,36 @@ impl Session {
                 let coeff = parse_double(coeff);
                 let img = self.geometry_image()?;
                 crate::filters::saturation::enhance_saturation(img, coeff, 0.0, 360.0, 1.0)?;
+            }
+            ("subsky", [degree, ..]) => {
+                self.geometry_image()?;
+                let degree = parse_unsigned(degree) as i32;
+                if !(1..=4).contains(&degree) {
+                    return Err(logged(invalid("Polynomial degree order must be within the [1, 4] range."), &mut log));
+                }
+                let image = self.geometry_image()?;
+                let channels = image.channels();
+                match crate::background::subtract(image, degree as usize, false, unix_time) {
+                    Ok(()) => {
+                        for name in ["red", "green", "blue"].into_iter().take(channels) {
+                            log(Message::Log(&format!("Background extraction from channel {name}.")));
+                        }
+                    }
+                    Err(error) if matches!(error.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => {
+                        return Err(logged(error, &mut log));
+                    }
+                    // Native process_subsky ignores a failed fit, logs it, and
+                    // continues the script with the existing image.
+                    Err(error) => log(Message::Log(error.to_string().trim_end())),
+                }
+            }
+            ("seqsubsky", [name, degree, args @ ..]) => {
+                let degree = parse_unsigned(degree) as i32;
+                self.transform_sequence(
+                    name, args, "bkg_", SequenceTransform::Background(degree),
+                    |frame| crate::background::subtract(frame, degree as usize, true, unix_time),
+                    &mut log,
+                ).map_err(|error| logged(error, &mut log))?;
             }
             ("gauss", [sigma, ..]) => {
                 let sigma = parse_double(sigma);
@@ -1339,20 +1370,10 @@ impl Session {
                     log(Message::Log(&line));
                 }
             }
-            ("seqstat", [sequencename, output_path, ..]) => {
-                let sequence_path = input_sequence(self.directory.join(sequencename), &self.fits_ext, &mut log);
-                let sequence = crate::sequence::Sequence::open(&sequence_path)?;
-                let mut file = std::fs::File::create(self.directory.join(output_path))?;
-                use std::io::Write;
-                writeln!(file, "Frame,Mean,Median,Sigma,AvgDev,Min,Max")?;
-                
-                for i in 0..sequence.frames().len() {
-                    let frame_path = sequence.frame_path(&sequence_path, i, "fit")?;
-                    let frame = crate::image_io::open(frame_path)?;
-                    let stat = crate::stats::statistics(&frame, 0, None)?;
-                    writeln!(file, "{},{},{},{},{},{},{}", i, stat.mean, stat.median, stat.sigma, stat.avg_dev, stat.min, stat.max)?;
-                }
-                log(Message::Log(&format!("Sequence statistics written to {}", output_path)));
+            ("seqstat", [name, output, options @ ..]) => {
+                let main = options.first().is_some_and(|option| option == "main");
+                self.export_sequence_statistics(name, output, main, &mut log)
+                    .map_err(|error| logged(error, &mut log))?;
             }
             ("findstar", []) => {
                 let image = self.image.as_ref().ok_or_else(|| invalid("'findstar'."))?;
@@ -1480,41 +1501,13 @@ impl Session {
                 let image = self.image.as_mut().ok_or_else(|| invalid("'resample'."))?;
                 crate::filters::geometry::resample(image, factor)?;
             }
-            ("seqcrop", [sequencename, x, y, w, h, tail @ ..]) => {
-                let mut prefix = "cropped_";
-                for arg in tail {
-                    if let Some(value) = arg.strip_prefix("-prefix=") {
-                        if value.is_empty() {
-                            return Err(invalid(format!("Missing argument to {arg}, aborting.")));
-                        }
-                        prefix = value;
-                    }
-                }
-                let x = crate::script::parse_unsigned(x) as u32;
-                let y = crate::script::parse_unsigned(y) as u32;
-                let w = crate::script::parse_unsigned(w) as u32;
-                let h = crate::script::parse_unsigned(h) as u32;
-                let seq_path = input_sequence(self.directory.join(sequencename), &self.fits_ext, &mut log);
-                let sequence = Sequence::open(&seq_path)?;
-                let ext = self.fits_ext.trim_start_matches('.');
-                let dir = seq_path.parent().unwrap_or_else(|| Path::new("."));
-                let mut cropped_count = 0usize;
-                for (idx, frame_meta) in sequence.frames().iter().enumerate() {
-                    if !frame_meta.included() {
-                        continue;
-                    }
-                    let frame_path = sequence.frame_path(&seq_path, idx, ext)?;
-                    let mut frame = FitsImage::open(&frame_path)?;
-                    frame.crop_top_left(x, y, w, h)?;
-                    let stem = sequence.regular_stem(idx)?;
-                    let out_name = format!("{prefix}{stem}.{ext}");
-                    frame.save_processed_image(&dir.join(&out_name), true)?;
-                    cropped_count += 1;
-                }
-                log(Message::Log(&format!(
-                    "Cropped {} frame(s) of sequence {} at {},{} size {}x{}",
-                    cropped_count, sequencename, x, y, w, h
-                )));
+            ("seqcrop", [name, x, y, w, h, args @ ..]) => {
+                let area = [parse_unsigned(x), parse_unsigned(y), parse_unsigned(w), parse_unsigned(h)];
+                self.transform_sequence(
+                    name, args, "cropped_", SequenceTransform::Crop(area),
+                    |frame| frame.crop_top_left(area[0] as u32, area[1] as u32, area[2] as u32, area[3] as u32),
+                    &mut log,
+                ).map_err(|error| logged(error, &mut log))?;
             }
             ("clahe", [limit, size, ..]) => {
                 let limit = crate::script::parse_double(limit);
@@ -2290,18 +2283,23 @@ fn parse_double(value: &str) -> f64 {
     value[..end].parse().unwrap_or(0.0)
 }
 
-/// `g_ascii_strtoull(word, NULL, 10)`: leading decimal digits, zero otherwise.
+/// `g_ascii_strtoull(word, NULL, 10)`: decimal prefix, optional sign and saturation.
 fn parse_unsigned(value: &str) -> u64 {
-    let digits: String = value
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    if digits.is_empty() {
-        // `strtoull()` reports zero when the word holds no digits at all.
+    let value = value.trim_start();
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let end = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
         return 0;
     }
-    digits.parse().unwrap_or(u64::MAX)
+    match digits[..end].parse::<u64>() {
+        Ok(number) if negative => number.wrapping_neg(),
+        Ok(number) => number,
+        Err(_) => u64::MAX,
+    }
 }
 
 #[cfg(test)]
@@ -2313,7 +2311,13 @@ mod tests {
         assert_eq!(parse_unsigned("2"), 2);
         assert_eq!(parse_unsigned("  17abc"), 17);
         assert_eq!(parse_unsigned("abc"), 0);
-        assert_eq!(parse_unsigned("-5"), 0);
+        assert_eq!(parse_unsigned("-5"), u64::MAX - 4);
+        assert_eq!(parse_unsigned(" +17abc"), 17);
+        assert_eq!(parse_unsigned("-0"), 0);
+        assert_eq!(parse_unsigned("-"), 0);
+        assert_eq!(parse_unsigned("++1"), 0);
+        assert_eq!(parse_unsigned("-18446744073709551615"), 1);
+        assert_eq!(parse_unsigned("-18446744073709551616"), u64::MAX);
         assert_eq!(parse_unsigned(""), 0);
         assert_eq!(parse_unsigned("99999999999999999999"), u64::MAX);
     }
@@ -2339,20 +2343,9 @@ fn with_suffix(mut path: PathBuf, suffix: &str) -> PathBuf {
 }
 
 fn input_sequence(path: PathBuf, fits_ext: &str, log: &mut impl FnMut(Message)) -> PathBuf {
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("ser"))
-        && path.is_file()
-    {
-        return path;
-    }
-    let direct = with_suffix(path.clone(), ".seq");
+    let direct = with_suffix(path, ".seq");
     if direct.is_file() {
         return direct;
-    }
-    let ser = with_suffix(path, ".ser");
-    if ser.is_file() {
-        return ser;
     }
     if let Some(stem) = direct.file_stem().and_then(|stem| stem.to_str())
         && !stem.ends_with(['_', '-'])
@@ -2477,8 +2470,11 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-/// C `printf("%e", x)` formatting for linear fit coefficients.
+/// C `printf("%e", x)` formatting for coefficients and sequence statistics.
 fn fmt_e6(x: f64) -> String {
+    if x.is_nan() && x.is_sign_negative() {
+        return "-nan".to_owned();
+    }
     if !x.is_finite() {
         return fmt_e3(x);
     }

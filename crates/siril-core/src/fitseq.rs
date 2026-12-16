@@ -133,6 +133,12 @@ impl FitSeqWriter {
     }
 
     pub fn finish(mut self) -> io::Result<usize> {
+        if self.frames_written == 0 {
+            // CFITSIO leaves an END-only block when every queued frame failed.
+            let mut empty = [b' '; BLOCK as usize];
+            empty[..3].copy_from_slice(b"END");
+            self.writer.write_all(&empty)?;
+        }
         self.writer.flush()?;
         Ok(self.frames_written)
     }
